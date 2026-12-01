@@ -1,0 +1,232 @@
+import type { Playlist, PlaylistState, Track } from '../model.ts';
+import { Store } from './store.ts';
+
+export class Failure extends Error {
+  constructor(message: string, readonly status = 400, readonly ambiguous = false) {
+    super(message);
+  }
+}
+
+export type Profile = { account_id: string; id: string; display_name?: string };
+export type Token = { access_token: string; refresh_token: string; expires_at: number; scope: string };
+type RawTrack = {
+  uri?: string; name?: string; artists?: { name: string }[];
+  album?: { name: string; images?: { url: string }[] };
+  show?: { name: string }; images?: { url: string }[];
+  duration_ms?: number; external_urls?: { spotify?: string };
+  is_local?: boolean; is_playable?: boolean; restrictions?: { reason: string };
+  linked_from?: { uri?: string };
+};
+type RawPlaylist = {
+  id: string; name: string; owner: { id: string; display_name?: string };
+  collaborative?: boolean; snapshot_id: string;
+  items?: { total: number }; tracks?: { total: number };
+  images?: { url: string }[]; external_urls?: { spotify?: string };
+};
+type Page<T> = { items: T[]; next: string | null; total: number };
+export const spotifyUri = /^spotify:(track|episode):[A-Za-z0-9]+$/;
+export const uriOf = (track: Track) => track.original ?? track.uri;
+export const aliases = (track: Track) => [track.uri, track.original].filter((uri): uri is string => Boolean(uri));
+
+function track(raw?: RawTrack | null, local = false): Track {
+  return {
+    uri: raw?.uri ?? null,
+    original: raw?.linked_from?.uri,
+    title: raw?.name ?? 'Unavailable item',
+    artist: raw?.artists?.map(artist => artist.name).join(', ') ?? raw?.show?.name ?? '',
+    album: raw?.album?.name ?? '',
+    duration: raw?.duration_ms ?? 0,
+    artwork: raw?.album?.images?.[0]?.url ?? raw?.images?.[0]?.url,
+    url: raw?.external_urls?.spotify,
+    available: Boolean(raw?.uri && spotifyUri.test(raw.uri) && !local && !raw.is_local && raw.is_playable !== false && !raw.restrictions),
+  };
+}
+
+export interface MusicService {
+  playlists(): Promise<Playlist[]>;
+  metadata(id: string): Promise<{ playlist: Playlist; snapshot: string }>;
+  state(id: string): Promise<PlaylistState>;
+  liked(): Promise<Track[]>;
+  likedCount(): Promise<number>;
+  search(query: string): Promise<Track[]>;
+  create(name: string): Promise<Playlist>;
+  add(id: string, uris: string[]): Promise<string>;
+  remove(id: string, uris: string[], snapshot: string): Promise<string>;
+  contains(uris: string[]): Promise<boolean[]>;
+  unlike(uris: string[]): Promise<void>;
+}
+
+export class Spotify implements MusicService {
+  private refreshTask?: Promise<Token>;
+  private blockedUntil = 0;
+  private quotaPausedUntil = 0;
+
+  constructor(private store: Store, readonly clientId: string, readonly callback: string) {}
+
+  async exchange(fields: Record<string, string>): Promise<Token> {
+    const response = await fetch('https://accounts.spotify.com/api/token', {
+      method: 'POST',
+      body: new URLSearchParams({ ...fields, client_id: this.clientId }),
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (response.status === 400 || response.status === 401) throw new Failure('Spotify authorization expired or was denied. Connect again.', 401);
+    if (!response.ok) throw new Failure('Spotify authorization is temporarily unavailable.', 503);
+    const data = await response.json();
+    return {
+      access_token: data.access_token,
+      expires_at: Date.now() + data.expires_in * 1000,
+      refresh_token: data.refresh_token ?? fields.refresh_token,
+      scope: data.scope ?? '',
+    };
+  }
+
+  private async token(force = false) {
+    const token = this.store.get<Token>('token');
+    if (!token) throw new Failure('Connect Spotify to continue.', 401);
+    if (!force && token.expires_at > Date.now() + 30_000) return token;
+
+    this.refreshTask ??= this.exchange({ grant_type: 'refresh_token', refresh_token: token.refresh_token })
+      .then(next => {
+        next.scope ||= token.scope;
+        this.store.put('token', next);
+        return next;
+      }).catch(error => {
+        if (error instanceof Failure && error.status === 401) this.store.remove('token');
+        throw error;
+      }).finally(() => { this.refreshTask = undefined; });
+    return this.refreshTask;
+  }
+
+  private async request<T>(path: string, method = 'GET', body?: unknown, supplied?: Token): Promise<T> {
+    const url = new URL(path, 'https://api.spotify.com/v1/');
+    if (url.origin !== 'https://api.spotify.com' || !url.pathname.startsWith('/v1/')) {
+      throw new Failure('Spotify returned an invalid page link.', 502);
+    }
+    const initial = supplied ?? await this.token();
+    const write = method !== 'GET';
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (this.quotaPausedUntil > Date.now()) throw new Failure('Spotify’s developer quota is exhausted. Try again later.', 429);
+      const wait = this.blockedUntil - Date.now();
+      if (wait > 5_000) throw new Failure(`Spotify is rate limiting requests. Try again in ${Math.ceil(wait / 1000)} seconds.`, 429);
+      if (wait > 0) await new Promise(resolve => setTimeout(resolve, wait));
+      const token = attempt > 0 && !supplied ? await this.token() : initial;
+      let response: Response;
+      try {
+        response = await fetch(url, {
+          method, signal: AbortSignal.timeout(15_000), redirect: 'error',
+          headers: { Authorization: `Bearer ${token.access_token}`, ...(body ? { 'Content-Type': 'application/json' } : {}) },
+          body: body ? JSON.stringify(body) : undefined,
+        });
+      } catch {
+        throw new Failure('Spotify did not respond. Check your connection.', 503, write);
+      }
+      if (response.status === 401 && !supplied && attempt === 0) {
+        await this.token(true);
+        continue;
+      }
+      if (response.status === 429) {
+        const data = await response.json().catch(() => null);
+        const seconds = Number(response.headers.get('retry-after') ?? 1);
+        if (data?.error?.reason === 'QUOTA_EXCEEDED') {
+          this.quotaPausedUntil = Date.now() + Math.max(60, seconds || 0) * 1000;
+          throw new Failure('Spotify’s developer quota is exhausted. Try again later.', 429);
+        }
+        this.blockedUntil = Date.now() + Math.max(1, seconds || 0) * 1000;
+        if (attempt < 2) continue;
+        throw new Failure('Spotify is rate limiting requests. Try again later.', 429);
+      }
+      if (response.status === 403) throw new Failure('Spotify denied access. Check playlist access, app permissions, or the Developer Dashboard allowlist.', 403);
+      if (!response.ok) throw new Failure(`Spotify returned HTTP ${response.status}.`, response.status, write && response.status >= 500);
+      try {
+        const body = await response.text();
+        return (body ? JSON.parse(body) : undefined) as T;
+      } catch {
+        throw new Failure('Spotify returned an unreadable response.', 502, write);
+      }
+    }
+    throw new Failure('Spotify could not complete the request.', 503);
+  }
+
+  profile(token: Token) {
+    return this.request<Profile>('me', 'GET', undefined, token);
+  }
+
+  private async pages<T>(path: string) {
+    const all: T[] = [];
+    const seen = new Set<string>();
+    let next: string | null = path;
+    while (next) {
+      if (seen.has(next)) throw new Failure('Spotify returned a repeated page.', 502);
+      seen.add(next);
+      const page: Page<T> = await this.request<Page<T>>(next);
+      all.push(...page.items);
+      next = page.next;
+    }
+    return all;
+  }
+
+  private summary(raw: RawPlaylist): Playlist {
+    const owned = this.store.get<Profile>('profile')?.id === raw.owner.id;
+    return {
+      id: raw.id, name: raw.name, owner: raw.owner.display_name ?? raw.owner.id,
+      access: owned ? 'owned' : raw.collaborative ? 'collaborative' : 'followed',
+      total: (raw.items ?? raw.tracks)?.total, artwork: raw.images?.[0]?.url,
+      url: raw.external_urls?.spotify ?? `https://open.spotify.com/playlist/${raw.id}`,
+    };
+  }
+
+  async playlists() {
+    return (await this.pages<RawPlaylist>('me/playlists?limit=50')).map(raw => this.summary(raw));
+  }
+
+  async metadata(id: string) {
+    const raw = await this.request<RawPlaylist>(`playlists/${encodeURIComponent(id)}`);
+    return { playlist: this.summary(raw), snapshot: raw.snapshot_id };
+  }
+
+  async state(id: string): Promise<PlaylistState> {
+    const before = await this.metadata(id);
+    if (before.playlist.access === 'followed') throw new Failure('Spotify limits playlist contents to owners and collaborators.', 403);
+    const items = await this.pages<{ item?: RawTrack; track?: RawTrack; is_local?: boolean } | null>(
+      `playlists/${encodeURIComponent(id)}/items?limit=50&additional_types=track,episode`,
+    );
+    const after = await this.metadata(id);
+    if (before.snapshot !== after.snapshot) throw new Failure('The playlist changed while loading. Try again.', 409);
+    return { ...after, tracks: items.map(item => track(item?.item ?? item?.track, item?.is_local)) };
+  }
+
+  async liked() {
+    return (await this.pages<{ track?: RawTrack }>('me/tracks?limit=50')).map(item => track(item.track));
+  }
+
+  async likedCount() {
+    return (await this.request<Page<unknown>>('me/tracks?limit=1')).total;
+  }
+
+  async search(query: string) {
+    const params = new URLSearchParams({ q: query, type: 'track', limit: '10' });
+    return (await this.request<{ tracks: Page<RawTrack> }>(`search?${params}`)).tracks.items.map(item => track(item));
+  }
+
+  async create(name: string) {
+    return this.summary(await this.request<RawPlaylist>('me/playlists', 'POST', { name, public: false }));
+  }
+
+  async add(id: string, uris: string[]) {
+    return (await this.request<{ snapshot_id: string }>(`playlists/${encodeURIComponent(id)}/items`, 'POST', { uris })).snapshot_id;
+  }
+
+  async remove(id: string, uris: string[], snapshot: string) {
+    return (await this.request<{ snapshot_id: string }>(`playlists/${encodeURIComponent(id)}/items`, 'DELETE', {
+      items: uris.map(uri => ({ uri })), snapshot_id: snapshot,
+    })).snapshot_id;
+  }
+
+  async contains(uris: string[]) {
+    return this.request<boolean[]>(`me/library/contains?${new URLSearchParams({ uris: uris.join(',') })}`);
+  }
+
+  async unlike(uris: string[]) {
+    await this.request(`me/library?${new URLSearchParams({ uris: uris.join(',') })}`, 'DELETE');
+  }
+}

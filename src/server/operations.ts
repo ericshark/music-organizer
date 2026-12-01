@@ -1,0 +1,312 @@
+import { randomUUID } from 'node:crypto';
+import type { Operation, Playlist, PlaylistState, Review, Track } from '../model.ts';
+import { Failure, aliases, spotifyUri, uriOf, type MusicService } from './spotify.ts';
+import { Store } from './store.ts';
+
+type Planned = { uri: string; label: string };
+type PlaylistStep = { kind: 'add' | 'remove'; playlist: Playlist; before: string[]; after: string[]; snapshot: string; batch: Planned[] };
+type Step = PlaylistStep | { kind: 'create'; name: string; backup: boolean; created?: Playlist } | { kind: 'unlike'; batch: Planned[] };
+type Destination = { id: string } | { name: string };
+
+export type Job = Operation & {
+  destination?: Destination;
+  current?: { playlist: Playlist; snapshot: string; uris: string[] };
+  backup?: { playlist: Playlist; snapshot: string; uris: string[] };
+  review?: { id: string; version: number };
+  source?: string[];
+  todo: Planned[];
+  added: Planned[];
+  pending?: Step;
+  expires: number;
+};
+
+const same = (left: string[], right: string[]) => left.length === right.length && left.every((item, index) => item === right[index]);
+const label = (track: Track) => track.artist ? `${track.title} — ${track.artist}` : track.title;
+function ordered(state: PlaylistState) {
+  return state.tracks.map(track => uriOf(track) ?? '');
+}
+
+export class Operations {
+  busy = false;
+  private runningId?: string;
+
+  constructor(private store: Store, private spotify: MusicService) {}
+
+  public(job: Job): Operation {
+    return {
+      id: job.id, kind: job.kind, status: job.status, target: job.target, requested: job.requested,
+      outcomes: job.outcomes, reviewCounts: job.reviewCounts, done: job.done, targetUrl: job.targetUrl, backupUrl: job.backupUrl, error: job.error,
+    };
+  }
+
+  get(id: string) {
+    const job = this.store.get<Job>('operation:' + id);
+    if (!job) throw new Failure('Operation not found.', 404);
+    if (job.status === 'running' && this.runningId !== job.id) {
+      job.status = 'paused';
+      job.error = 'The app stopped before this operation finished.';
+      this.save(job);
+    }
+    return job;
+  }
+
+  reviewRunning(id: string) {
+    return this.runningId !== undefined && this.get(this.runningId).review?.id === id;
+  }
+
+  private save(job: Job) { this.store.put('operation:' + job.id, job); }
+
+  private draft(kind: Job['kind'], target: string): Job {
+    return { id: randomUUID(), kind, target, status: 'preview', requested: [], outcomes: [], done: 0, todo: [], added: [], expires: Date.now() + 30 * 60_000 };
+  }
+
+  async cleanup(review: Review) {
+    const live = await this.spotify.metadata(review.source.playlist.id);
+    if (live.snapshot !== review.source.snapshot) throw new Failure('Spotify changed this playlist. Start a fresh review to apply changes.', 409);
+
+    const job = this.draft('cleanup', live.playlist.name);
+    job.review = { id: review.id, version: review.version };
+    job.source = ordered(review.source);
+    const counts = { keep: 0, remove: 0, skip: 0, unreviewed: review.source.tracks.length };
+    for (const decision of Object.values(review.decisions)) {
+      counts[decision]++;
+      counts.unreviewed--;
+    }
+    job.reviewCounts = counts;
+    job.current = { ...live, uris: job.source };
+    job.targetUrl = live.playlist.url;
+    const groups = new Map<string, number[]>();
+    for (const [index, uri] of job.source.entries()) {
+      const group = groups.get(uri);
+      if (group) group.push(index);
+      else groups.set(uri, [index]);
+    }
+    for (const [uri, indices] of groups) {
+      const chosen = indices.filter(index => review.decisions[index] === 'remove');
+      if (!chosen.length) continue;
+      const name = label(review.source.tracks[indices[0]]);
+      if (chosen.length !== indices.length) {
+        job.outcomes.push({ label: name, result: 'Mixed decisions · left in place' });
+        continue;
+      }
+      job.todo.push({ uri, label: name });
+      job.requested.push(...chosen.map(index => `${index + 1}. ${label(review.source.tracks[index])}`));
+    }
+    if (job.todo.length && review.source.tracks.some(track => !track.available || !spotifyUri.test(uriOf(track) ?? ''))) {
+      const blocked = review.source.tracks.find(track => !track.available || !spotifyUri.test(uriOf(track) ?? ''))!;
+      throw new Failure(`A complete Spotify backup is unavailable. Check “${blocked.title}” in the source playlist.`, 409);
+    }
+    this.save(job);
+    return this.public(job);
+  }
+
+  async copy(kind: 'copy' | 'transfer', tracks: Track[], destination: Destination, outcomes: Job['outcomes'] = []) {
+    const state = 'id' in destination ? await this.spotify.state(destination.id) : undefined;
+    const job = this.draft(kind, state?.playlist.name ?? ('name' in destination ? destination.name : 'Playlist'));
+    job.destination = destination;
+    job.outcomes = outcomes;
+    if (state) {
+      job.current = { playlist: state.playlist, snapshot: state.snapshot, uris: ordered(state) };
+      job.targetUrl = state.playlist.url;
+    }
+    const seen = new Set(state?.tracks.flatMap(aliases));
+    for (const track of tracks) {
+      const uri = uriOf(track);
+      const name = label(track);
+      if (!uri || !track.available || !/^spotify:track:[A-Za-z0-9]+$/.test(uri)) {
+        job.outcomes.push({ label: name, result: 'Unavailable' });
+        continue;
+      }
+      if (aliases(track).some(alias => seen.has(alias))) {
+        job.outcomes.push({ label: name, result: 'Duplicate · skipped' });
+        continue;
+      }
+      for (const alias of aliases(track)) seen.add(alias);
+      job.todo.push({ uri, label: name });
+      job.requested.push(name);
+    }
+    this.save(job);
+    return this.public(job);
+  }
+
+  async unlike(copy: Job) {
+    if (copy.kind !== 'copy' || !copy.current || !copy.added.length || !['complete', 'conflict', 'paused'].includes(copy.status)) {
+      throw new Failure('There are no verified additions to unlike.', 409);
+    }
+    const destination = await this.spotify.state(copy.current.playlist.id);
+    const present = new Set(destination.tracks.flatMap(aliases));
+    const job = this.draft('unlike', 'Liked Songs');
+    job.destination = { id: destination.playlist.id };
+    job.targetUrl = destination.playlist.url;
+    const added = copy.added.filter(item => present.has(item.uri));
+    for (let index = 0; index < added.length; index += 40) {
+      const batch = added.slice(index, index + 40);
+      const saved = await this.spotify.contains(batch.map(item => item.uri));
+      job.todo.push(...batch.filter((_, position) => saved[position]));
+    }
+    job.requested = job.todo.map(item => item.label);
+    this.save(job);
+    return this.public(job);
+  }
+
+  start(id: string, retry: boolean) {
+    if (this.busy) throw new Failure('Another Spotify operation is running.', 409);
+    const job = this.get(id);
+    if (job.status !== (retry ? 'paused' : 'preview')) throw new Failure('This operation cannot be started again.', 409);
+    if (!retry && Date.now() > job.expires) throw new Failure('This preview expired. Create a fresh preview.', 409);
+    if (!job.todo.length && !job.pending) throw new Failure('There are no changes to apply.');
+    if (job.review) {
+      const draft = this.store.get<Review>('review:' + job.review.id);
+      if (draft?.version !== job.review.version || draft.closed) throw new Failure('The review changed. Create a fresh preview.', 409);
+    }
+    job.status = 'running';
+    job.error = undefined;
+    this.save(job);
+    this.busy = true;
+    this.runningId = job.id;
+    void this.run(job).catch(error => {
+      job.status = error instanceof Failure && error.status === 409 ? 'conflict' : 'paused';
+      job.error = error instanceof Error ? error.message : 'The operation stopped.';
+      this.save(job);
+    }).finally(() => {
+      this.busy = false;
+      this.runningId = undefined;
+    });
+    return this.public(job);
+  }
+
+  private async checked(current: NonNullable<Job['current']>) {
+    const live = await this.spotify.metadata(current.playlist.id);
+    if (live.snapshot !== current.snapshot) throw new Failure('The playlist changed in Spotify. Open it and create a fresh preview.', 409);
+  }
+
+  private async send<T>(job: Job, step: Step, request: () => Promise<T>) {
+    job.pending = step;
+    this.save(job);
+    try {
+      return await request();
+    } catch (error) {
+      if (error instanceof Failure && !error.ambiguous) {
+        delete job.pending;
+        this.save(job);
+      }
+      throw error;
+    }
+  }
+
+  private finish(job: Job, step: PlaylistStep, state: PlaylistState) {
+    const record = { playlist: state.playlist, snapshot: state.snapshot, uris: step.after };
+    if (job.kind === 'cleanup' && step.kind === 'add') {
+      job.backup = record;
+    } else {
+      job.current = record;
+      const completed = new Set(step.batch.map(item => item.uri));
+      job.todo = job.todo.filter(item => !completed.has(item.uri));
+      if (step.kind === 'add') job.added.push(...step.batch);
+      job.done += step.kind === 'remove' ? step.before.length - step.after.length : step.batch.length;
+      const outcomes = step.kind === 'remove'
+        ? step.before.flatMap(uri => {
+          const item = step.batch.find(candidate => candidate.uri === uri);
+          return item ? [{ label: item.label, result: 'Removed from playlist' }] : [];
+        })
+        : step.batch.map(item => ({ label: item.label, result: 'Added' }));
+      job.outcomes.push(...outcomes);
+    }
+    delete job.pending;
+    this.save(job);
+  }
+
+  private finishUnlike(job: Job, batch: Planned[]) {
+    const completed = new Set(batch.map(item => item.uri));
+    job.todo = job.todo.filter(item => !completed.has(item.uri));
+    job.done += batch.length;
+    job.outcomes.push(...batch.map(item => ({ label: item.label, result: 'Removed from Liked Songs' })));
+    delete job.pending;
+    this.save(job);
+  }
+
+  private async reconcile(job: Job) {
+    const step = job.pending;
+    if (!step) return;
+    if (step.kind === 'create') {
+      if (!step.created) throw new Failure('Spotify may have created the playlist. Check your playlists before creating a fresh preview.', 409);
+      const state = await this.spotify.state(step.created.id);
+      if (state.tracks.length) throw new Failure('The new playlist already contains items. Check it in Spotify.', 409);
+      job[step.backup ? 'backup' : 'current'] = { playlist: step.created, snapshot: state.snapshot, uris: [] };
+      delete job.pending;
+      this.save(job);
+      return;
+    }
+    if (step.kind === 'unlike') {
+      const saved = await this.spotify.contains(step.batch.map(item => item.uri));
+      if (saved.every(value => !value)) return this.finishUnlike(job, step.batch);
+      throw new Failure('Spotify did not confirm the unlike request. Check Liked Songs before continuing.', 409);
+    }
+    const state = await this.spotify.state(step.playlist.id);
+    if (!same(ordered(state), step.after) || state.snapshot === step.snapshot) {
+      throw new Failure('Spotify did not confirm the pending batch. Check the playlist before creating a fresh preview.', 409);
+    }
+    this.finish(job, step, state);
+  }
+
+  private async create(job: Job, name: string, backup = false) {
+    const step: Extract<Step, { kind: 'create' }> = { kind: 'create', name, backup };
+    step.created = await this.send(job, step, () => this.spotify.create(name));
+    if (!backup) job.targetUrl = step.created.url;
+    this.save(job);
+    await this.reconcile(job);
+  }
+
+  private async playlistBatch(job: Job, current: NonNullable<Job['current']>, batch: Planned[], kind: PlaylistStep['kind']) {
+    if (job.kind === 'cleanup' && kind === 'remove' && job.backup) await this.checked(job.backup);
+    await this.checked(current);
+    const uris = batch.map(item => item.uri);
+    const removals = new Set(uris);
+    const after = kind === 'add' ? [...current.uris, ...uris] : current.uris.filter(uri => !removals.has(uri));
+    const step: PlaylistStep = { kind, playlist: current.playlist, snapshot: current.snapshot, before: current.uris, after, batch };
+    const snapshot = await this.send(job, step, () => kind === 'add'
+      ? this.spotify.add(current.playlist.id, uris)
+      : this.spotify.remove(current.playlist.id, uris, current.snapshot));
+    const state = await this.spotify.state(current.playlist.id);
+    if (snapshot !== state.snapshot || !same(ordered(state), after)) {
+      throw new Failure('Spotify returned unexpected playlist contents. Check the playlist before continuing.', 409);
+    }
+    this.finish(job, step, state);
+  }
+
+  private async run(job: Job) {
+    await this.reconcile(job);
+    if (job.kind === 'cleanup' && job.source && job.current) {
+      await this.checked(job.current);
+      if (!job.backup) {
+        const suffix = ` · backup ${job.id.slice(0, 8)}`;
+        await this.create(job, job.target.slice(0, 100 - suffix.length) + suffix, true);
+      }
+      while (job.backup!.uris.length < job.source.length) {
+        const start = job.backup!.uris.length;
+        await this.playlistBatch(job, job.backup!, job.source.slice(start, start + 100).map(uri => ({ uri, label: uri })), 'add');
+      }
+      await this.checked(job.backup!);
+      job.backupUrl = job.backup!.playlist.url;
+      this.save(job);
+      while (job.todo.length) await this.playlistBatch(job, job.current, job.todo.slice(0, 100), 'remove');
+      const review = this.store.get<Review>('review:' + job.review!.id);
+      if (review && review.version === job.review!.version) this.store.put('review:' + review.id, { ...review, closed: true });
+    } else if (job.kind === 'unlike' && job.destination && 'id' in job.destination) {
+      while (job.todo.length) {
+        const state = await this.spotify.state(job.destination.id);
+        const present = new Set(state.tracks.flatMap(aliases));
+        const batch = job.todo.slice(0, 40);
+        if (batch.some(item => !present.has(item.uri))) throw new Failure('A track is no longer in the destination. Preview the unlike operation again.', 409);
+        const uris = batch.map(item => item.uri);
+        await this.send(job, { kind: 'unlike', batch }, () => this.spotify.unlike(uris));
+        await this.reconcile(job);
+      }
+    } else {
+      if (!job.current && job.destination && 'name' in job.destination) await this.create(job, job.destination.name);
+      while (job.todo.length && job.current) await this.playlistBatch(job, job.current, job.todo.slice(0, 100), 'add');
+    }
+    job.status = 'complete';
+    this.save(job);
+  }
+}

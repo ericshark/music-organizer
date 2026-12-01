@@ -1,0 +1,105 @@
+import type { Playlist, Track } from '../src/model.ts';
+import { Failure, type MusicService } from '../src/server/spotify.ts';
+import { Store } from '../src/server/store.ts';
+
+export function fakeTrack(index: number, title = 'Track ' + index): Track {
+  return {
+    uri: 'spotify:track:T' + index, title, artist: 'Test Artist', album: 'Test Album',
+    duration: 180_000, available: true, url: 'https://open.spotify.com/track/T' + index,
+  };
+}
+
+export function testStore(file = ':memory:') {
+  const store = new Store(file);
+  if (!store.get('token')) {
+    store.put('token', { access_token: 'fixture', refresh_token: 'fixture', scope: 'user-library-modify', expires_at: Date.now() + 3600_000 });
+    store.put('profile', { account_id: 'fixture', id: 'fixture', display_name: 'Test Listener' });
+  }
+  return store;
+}
+
+export class FakeSpotify implements MusicService {
+  readonly saved = new Set(Array.from({ length: 50 }, (_, index) => fakeTrack(index + 1).uri!));
+  readonly events: string[] = [];
+  private readonly catalog = new Map(Array.from({ length: 510 }, (_, index) => [fakeTrack(index + 1).uri!, fakeTrack(index + 1)]));
+  readonly records = new Map<string, { playlist: Playlist; revision: number; tracks: Track[] }>();
+  failBackup = false;
+  loseAddResponse = false;
+  lostCreateResponse = false;
+  ambiguous = false;
+  searchResults?: Track[];
+
+  constructor(total = 405) {
+    this.insert('source', 'Listening queue', Array.from({ length: total }, (_, index) => fakeTrack(index + 1)));
+    this.insert('dest', 'Weekend mix', [fakeTrack(2)]);
+  }
+
+  insert(id: string, name: string, tracks: Track[] = []) {
+    const playlist: Playlist = { id, name, owner: 'Test Listener', access: 'owned', url: 'https://open.spotify.com/playlist/' + id };
+    this.records.set(id, { playlist, revision: 0, tracks });
+    return playlist;
+  }
+
+  record(id: string) {
+    const record = this.records.get(id);
+    if (!record) throw new Failure('Playlist missing.', 404);
+    return record;
+  }
+
+  async playlists() {
+    return [...this.records.values()].map(record => ({ ...record.playlist, total: record.tracks.length }));
+  }
+
+  async metadata(id: string) {
+    const record = this.record(id);
+    return { playlist: record.playlist, snapshot: id + '-' + record.revision };
+  }
+
+  async state(id: string) {
+    return { ...await this.metadata(id), tracks: structuredClone(this.record(id).tracks) };
+  }
+
+  async liked() { return [...this.saved].map(uri => this.catalog.get(uri)!); }
+  async likedCount() { return this.saved.size; }
+  async search(query: string) {
+    if (this.searchResults) return this.searchResults;
+    const index = Number(query.match(/track\s+(\d+)/i)?.[1]);
+    return index ? [fakeTrack(index), fakeTrack(500, 'Track ' + index + ' - Live')] : [];
+  }
+
+  async create(name: string) {
+    const id = 'playlist' + this.records.size;
+    this.events.push('create:' + id);
+    const playlist = this.insert(id, name);
+    if (this.lostCreateResponse) throw new Failure('Creation timed out.', 503, true);
+    return playlist;
+  }
+
+  async add(id: string, uris: string[]) {
+    this.events.push('add:' + id);
+    if (this.failBackup && id.startsWith('playlist')) throw new Failure('Backup is temporarily unavailable.', 503);
+    const record = this.record(id);
+    record.tracks.push(...uris.map(uri => this.catalog.get(uri)!));
+    record.revision++;
+    if (this.loseAddResponse) {
+      this.loseAddResponse = false;
+      throw new Failure('Response vanished.', 503, true);
+    }
+    return (await this.metadata(id)).snapshot;
+  }
+
+  async remove(id: string, uris: string[], snapshot: string) {
+    if ((await this.metadata(id)).snapshot !== snapshot) throw new Failure('Snapshot conflict.', 409);
+    this.events.push('remove:' + id);
+    const record = this.record(id);
+    record.tracks = record.tracks.filter(track => !uris.includes(track.uri!));
+    record.revision++;
+    return (await this.metadata(id)).snapshot;
+  }
+
+  async contains(uris: string[]) { return uris.map(uri => this.saved.has(uri)); }
+  async unlike(uris: string[]) {
+    this.events.push('unlike');
+    for (const uri of uris) this.saved.delete(uri);
+  }
+}
