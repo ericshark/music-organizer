@@ -65,6 +65,7 @@ export class Operations {
 
   async cleanup(review: Review, selected?: number[], destination?: Destination) {
     const live = await this.spotify.metadata(review.source.playlist.id);
+    if (live.playlist.access !== 'owned') throw new Failure('Choose a playlist you own to review.', 403);
     if (live.snapshot !== review.source.snapshot) throw new Failure('Spotify changed this playlist. Start a fresh review to apply changes.', 409);
 
     if (destination && selected) return this.move(review, selected, destination, live);

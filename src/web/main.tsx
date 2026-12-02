@@ -8,7 +8,7 @@ import { TransferPage } from './transfer.tsx';
 import { api, Artwork, Dialog, ErrorNote, PageTitle, SpotifyLink, useAction } from './ui.tsx';
 import './style.css';
 
-type Status = { configured: boolean; connected: boolean; canUnlike: boolean; account?: string };
+type Status = { configured: boolean; connected: boolean; canPlay: boolean; canUnlike: boolean; account?: string };
 type LibraryHistory = {
   reviews: { id: string; playlist: Playlist; total: number; reviewed: number; closed: boolean }[];
   imports: { id: string; count: number }[];
@@ -109,6 +109,7 @@ function App() {
 
   const progress = operation?.status === 'running';
   const authError = initial.get('auth');
+  const ownedPlaylists = playlists.filter(playlist => playlist.access === 'owned');
   return <div className="shell">
     <aside>
       <a className="brand" href="/" onClick={navigate}><span className="brand-icon"><AudioLines size={24} /></span><span>Music<br />Organizer</span></a>
@@ -144,12 +145,12 @@ function App() {
         </section>
         {connected && <div className="dashboard-grid">
           <section className="panel">
-            <div className="section-head"><h2>Spotify playlists</h2><span className="muted">{playlists.length} playlists · {liked ?? '—'} liked songs</span></div>
-            {playlists.length ? playlists.slice(0, 6).map(playlist => <div className="library-row" key={playlist.id}>
-              <Artwork src={playlist.artwork} href={playlist.url} /><div className="grow"><strong>{playlist.name}</strong><small>{playlist.owner}</small></div>
-              {playlist.access === 'followed' ? <SpotifyLink url={playlist.url}>Spotify</SpotifyLink> :
-                <a className="secondary" href={'/review?playlist=' + playlist.id} onClick={navigate}>Review</a>}
-            </div>) : <p className="empty">No Spotify playlists to show.</p>}
+            <div className="section-head"><h2>Your playlists</h2><span className="muted">{ownedPlaylists.length} playlists · {liked ?? '—'} liked songs</span></div>
+            {ownedPlaylists.length ? ownedPlaylists.slice(0, 6).map(playlist => <a className="library-row dashboard-playlist" key={playlist.id}
+              href={'/review?playlist=' + playlist.id} onClick={navigate}>
+              <Artwork src={playlist.artwork} /><div className="grow"><strong>{playlist.name}</strong><small>{playlist.total === undefined ? 'Spotify playlist' : `${playlist.total} tracks`}</small></div>
+              <ArrowRight aria-hidden="true" size={18} />
+            </a>) : <p className="empty">Your Spotify playlists will appear here.</p>}
             <div className="section-foot"><a className="external" href="/review" onClick={navigate}>Browse all playlists <ArrowRight size={16} /></a></div>
           </section>
           <section className="panel">
@@ -187,7 +188,7 @@ function App() {
       </> : !connected ? <section className="panel import-panel"><div className="import-icon"><Disc3 size={28} /></div>
         <h1>{status ? 'Connect Spotify to continue' : 'Checking Spotify connection…'}</h1>
         {status && <button className="primary" onClick={() => setSettings(true)}>Connect Spotify</button>}
-      </section> : route === '/review' ? <ReviewPage key={route + initial.toString()} playlists={playlists} initial={initial} onPreview={setOperation} modal={Boolean(operation || settings)} />
+      </section> : route === '/review' ? <ReviewPage key={route + initial.toString()} playlists={playlists} initial={initial} canPlay={status.canPlay} onPreview={setOperation} modal={Boolean(operation || settings)} />
         : route === '/organize' ? <OrganizePage playlists={playlists} onPreview={setOperation} />
           : <TransferPage key={route + initial.toString()} playlists={playlists} initial={initial} onPreview={setOperation} />}
     </main>

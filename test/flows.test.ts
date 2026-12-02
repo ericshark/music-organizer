@@ -207,3 +207,12 @@ test('Takeout library titles and video-only playlist rows can be matched and una
   assert.equal(missing.status, 'missing');
   assert.equal(missing.videoId, 'track000004');
 });
+
+test('review rejects an unowned source even when the playlist can be read', async t => {
+  const { app, send, service } = fixture();
+  t.after(() => app.close());
+  service.insert('shared', 'Shared playlist').access = 'collaborative';
+  const response = await send('/reviews', 'POST', { playlist: 'shared' });
+  assert.equal(response.statusCode, 403);
+  assert.match(response.body, /playlist you own/);
+});

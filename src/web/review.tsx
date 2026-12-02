@@ -1,7 +1,9 @@
 import { useEffect, useEffectEvent, useMemo, useState } from 'react';
-import { ArrowLeft, ArrowRight, Check, ArrowRightLeft, ListMusic, Play, RotateCcw, SkipForward, Trash2 } from 'lucide-react';
+import { ArrowLeft, ArrowRight, Check, ArrowRightLeft, Headphones, ListMusic, Play, RotateCcw, Search, SkipForward, Trash2 } from 'lucide-react';
 import type { Decision, Operation, Playlist, Review, Track } from '../model.ts';
 import { api, Artwork, DestinationPicker, Dialog, duration, ErrorNote, PageTitle, SpotifyLink, TrackName, useAction, type Destination } from './ui.tsx';
+
+import { PlaylistPlayer, spotifyTrack, usePlaylistPlayback } from './playback.tsx';
 
 const choices = [
   { decision: 'keep', name: 'Keep', key: 'K', Icon: Check },
@@ -17,8 +19,8 @@ function alternateKey(title: string, artist: string) {
 type SavedReview = Omit<Review, 'undo'> & { undoCount: number };
 type Patch = { cursor?: number; indices?: number[]; decision?: Decision; undo?: boolean };
 
-export function ReviewPage({ playlists, initial, onPreview, modal }: {
-  playlists: Playlist[]; initial: URLSearchParams; onPreview: (operation: Operation) => void; modal: boolean;
+export function ReviewPage({ playlists, initial, canPlay, onPreview, modal }: {
+  playlists: Playlist[]; initial: URLSearchParams; canPlay: boolean; onPreview: (operation: Operation) => void; modal: boolean;
 }) {
   const [review, setReview] = useState<SavedReview>();
   const [focused, setFocused] = useState(false);
@@ -30,6 +32,15 @@ export function ReviewPage({ playlists, initial, onPreview, modal }: {
   const [filter, setFilter] = useState('all');
   const [sort, setSort] = useState('order');
   const action = useAction();
+  const playback = usePlaylistPlayback(Boolean(review) && canPlay);
+  const enableUrl = '/auth/spotify?playback=1' + (review ? '&review=' + review.id : '');
+
+  function playTrack(track: Track, index: number) {
+    const uri = spotifyTrack(track)?.[0];
+    if (!uri) return;
+    setPlaying(index);
+    if (canPlay) playback.play(uri);
+  }
 
   function open(key: string, resume = false, fresh = false) {
     void action.run(async () => {
@@ -38,6 +49,7 @@ export function ReviewPage({ playlists, initial, onPreview, modal }: {
       setReview({ ...draft, undoCount: draft.undo.length });
       setSelected(new Set());
       setPlaying(undefined);
+      playback.close();
       window.history.replaceState(null, '', '/review?draft=' + draft.id);
     });
   }
@@ -116,19 +128,23 @@ export function ReviewPage({ playlists, initial, onPreview, modal }: {
     return () => window.removeEventListener('keydown', handler);
   }, []);
 
-  if (!review || !tracks) return <>
-    <PageTitle title="Review playlists">Open a playlist to listen and manage its tracks.</PageTitle>
-    <ErrorNote error={action.error} />
-    {action.busy && <p role="status">Loading playlist…</p>}
-    <section className="panel">
-      {playlists.length ? playlists.map(playlist => <div className="library-row" key={playlist.id}>
-        <Artwork src={playlist.artwork} href={playlist.url} /><div className="grow">{playlist.access === 'followed' ? <strong>{playlist.name}</strong> :
-          <button className="playlist-name" disabled={action.busy} onClick={() => open(playlist.id)}>{playlist.name}</button>}<small>{playlist.owner}</small></div>
-        {playlist.access === 'followed' ? <small>Contents restricted by Spotify</small>
-          : <button className="secondary" disabled={action.busy} onClick={() => open(playlist.id)}>Review <ArrowRight size={16} /></button>}
-      </div>) : <p className="muted">No playlists available.</p>}
-    </section>
-  </>;
+  if (!review || !tracks) {
+    const owned = playlists.filter(playlist => playlist.access === 'owned');
+    return <div className="review-studio">
+      <PageTitle title="Your playlists">Choose a playlist to listen, sort, and make changes.</PageTitle>
+      <ErrorNote error={action.error} />
+      {action.busy && <p role="status">Opening playlist…</p>}
+      <div className="playlist-shelf" aria-label="Your Spotify playlists">
+        {owned.map(playlist => <button className="playlist-cover-card" key={playlist.id} disabled={action.busy} onClick={() => open(playlist.id)}>
+          <Artwork src={playlist.artwork} size="large" />
+          <span className="playlist-card-label"><span><strong>{playlist.name}</strong>
+            <small>{playlist.total === undefined ? 'Spotify playlist' : `${playlist.total} ${playlist.total === 1 ? 'track' : 'tracks'}`}</small></span>
+            <ArrowRight aria-hidden="true" size={20} /></span>
+        </button>)}
+      </div>
+      {!owned.length && !action.busy && <p className="notice">Playlists you create in Spotify will appear here.</p>}
+    </div>;
+  }
 
   const current = tracks[review.cursor];
   const counts = { keep: 0, remove: 0, skip: 0 };
@@ -152,9 +168,13 @@ export function ReviewPage({ playlists, initial, onPreview, modal }: {
       onPreview(operation);
     });
   }
-  return <>
-    <a className="back" href="/review"><ArrowLeft size={16} /> Playlists</a>
-    <PageTitle title={review.source.playlist.name}>{review.closed ? 'Cleanup complete' : 'Playlist review'} · {tracks.length} tracks</PageTitle>
+  const trackWaiting = canPlay && !playback.ready && !playback.fallback;
+  return <div className="review-studio">
+    <a className="back" href="/review"><ArrowLeft size={16} /> Your playlists</a>
+    <header className="playlist-masthead">
+      <Artwork src={review.source.playlist.artwork} href={review.source.playlist.url} size="large" />
+      <div><h1>{review.source.playlist.name}</h1><p>{tracks.length} {tracks.length === 1 ? 'track' : 'tracks'}{review.closed ? ' · Reviewed' : ''}</p></div>
+    </header>
     <ErrorNote error={action.error} />
     {action.error && <button className="secondary recovery" disabled={action.busy} onClick={() => open(review.source.playlist.id, false, true)}>Start fresh review</button>}
     <div className="review-footer">
@@ -188,12 +208,14 @@ export function ReviewPage({ playlists, initial, onPreview, modal }: {
       </div>
     </section> : <p className="notice">This playlist is empty.</p>}
     </>}
-    {playing !== undefined && tracks[playing] && <PlaylistPlayer track={tracks[playing]} close={() => setPlaying(undefined)} />}
     <section className="panel playlist-tracks">
-      <div className="toolbar"><label>Search tracks<input value={query} onChange={event => setQuery(event.target.value)} /></label>
+      <div className="toolbar playlist-tools"><label className="track-search">Search tracks
+        <span><Search size={17} aria-hidden="true" /><input value={query} placeholder="Title, artist, or album" onChange={event => setQuery(event.target.value)} /></span></label>
         <label>Decision<select value={filter} onChange={event => setFilter(event.target.value)}>{['all', 'keep', 'remove', 'skip', 'unreviewed'].map(value =>
           <option key={value} value={value}>{value === 'all' ? 'All decisions' : value}</option>)}</select></label>
         <label>Sort<select value={sort} onChange={event => setSort(event.target.value)}><option value="order">Playlist order</option><option value="title">Title</option><option value="artist">Artist</option></select></label>
+        {!canPlay && playing === undefined && <a className="secondary playback-setup" href={enableUrl}><Headphones size={17} /> Enable browser playback</a>}
+        {trackWaiting && <small role="status">Connecting Spotify player…</small>}
       </div>
       <div className="toolbar bulk-toolbar">
         <label className="check"><input type="checkbox" disabled={!rows.length || review.closed}
@@ -210,16 +232,18 @@ export function ReviewPage({ playlists, initial, onPreview, modal }: {
       </div>
       <div className="table-wrap"><table><thead><tr>
         <th scope="col">Select</th><th scope="col">Play</th><th scope="col">Track</th><th scope="col">Album</th><th scope="col">Time</th><th scope="col">Decision</th>
-      </tr></thead><tbody>{rows.map(({ track, index }) => <tr key={index} data-selected={selected.has(index)}>
+      </tr></thead><tbody>{rows.map(({ track, index }) => <tr key={index} data-selected={selected.has(index)} data-playing={playing === index}>
         <td><input type="checkbox" aria-label={`Select ${track.title} at ${index + 1}`} disabled={review.closed} checked={selected.has(index)}
           onChange={event => select([index], event.target.checked)} /></td>
-        <td><button className="icon track-play" disabled={!spotifyTrack(track)}
-          aria-label={`Play ${track.title}`} aria-pressed={playing === index} onClick={() => setPlaying(index)}><Play size={16} /></button></td>
+        <td><button className="icon track-play" disabled={!spotifyTrack(track) || trackWaiting}
+          aria-label={`Play ${track.title}`} aria-pressed={playing === index} onClick={() => playTrack(track, index)}><Play size={16} /></button></td>
         <td><TrackName track={track} /></td><td>{track.album}</td><td>{duration(track.duration)}</td>
         <td>{review.decisions[index] ?? '—'}{(duplicateCounts.get(track.original ?? track.uri ?? '') ?? 0) > 1 && <small>Repeated track</small>}</td>
       </tr>)}</tbody></table></div>
       {!rows.length && <p className="empty">{tracks.length ? 'No tracks match these filters.' : 'This playlist is empty.'}</p>}
     </section>
+    {playing !== undefined && tracks[playing] && <PlaylistPlayer track={tracks[playing]} enabled={canPlay} enableUrl={enableUrl}
+      playback={playback} close={() => { playback.close(); setPlaying(undefined); }} />}
     {choosingDestination && <Dialog title={`Move ${selected.size} ${selected.size === 1 ? 'track' : 'tracks'}`} onClose={() => setChoosingDestination(false)}>
       <p>Choose where to add the selected tracks. Music Organizer verifies the destination before removing anything from this playlist.</p>
       <ErrorNote error={action.error} />
@@ -227,27 +251,5 @@ export function ReviewPage({ playlists, initial, onPreview, modal }: {
       <div className="actions"><button className="primary" disabled={action.busy || ('name' in destination && !destination.name.trim())}
         onClick={() => previewSelection(destination)}>Preview move</button></div>
     </Dialog>}
-  </>;
-}
-
-function spotifyTrack(track: Track) {
-  return /^spotify:(track|episode):([A-Za-z0-9]+)$/.exec(track.uri ?? '');
-}
-
-function PlaylistPlayer({ track, close }: { track: Track; close: () => void }) {
-  const match = spotifyTrack(track);
-  if (!match) return null;
-  const [, kind, id] = match;
-  return <section className="panel playlist-player" aria-label="Spotify player">
-    <div className="player-header">
-      <strong>{track.title}</strong>
-      <div className="actions">
-        <a className="secondary" href={`spotify:${kind}:${id}`}>Open Spotify desktop</a>
-        <SpotifyLink url={track.url ?? `https://open.spotify.com/${kind}/${id}`}>Open web player</SpotifyLink>
-        <button className="secondary" onClick={close}>Close player</button>
-      </div>
-    </div>
-    <iframe key={id} title={`Spotify player for ${track.title}`} src={`https://open.spotify.com/embed/${kind}/${id}`}
-      allow="autoplay; clipboard-write; encrypted-media; fullscreen; picture-in-picture" height="152" width="100%" />
-  </section>;
+  </div>;
 }

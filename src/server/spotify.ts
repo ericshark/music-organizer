@@ -8,6 +8,11 @@ export class Failure extends Error {
 }
 
 export type Profile = { account_id: string; id: string; display_name?: string };
+export const playbackScopes = ['streaming', 'user-read-email', 'user-read-private', 'user-modify-playback-state'];
+export function hasPlayback(token?: Token) {
+  const scopes = new Set(token?.scope.split(' '));
+  return playbackScopes.every(scope => scopes.has(scope));
+}
 export type Token = { access_token: string; refresh_token: string; expires_at: number; scope: string };
 type RawTrack = {
   uri?: string; name?: string; artists?: { name: string }[];
@@ -147,8 +152,9 @@ export class Spotify implements MusicService {
     throw new Failure('Spotify could not complete the request.', 503);
   }
 
-  profile(token: Token) {
-    return this.request<Profile>('me', 'GET', undefined, token);
+  async profile(token: Token): Promise<Profile> {
+    const { account_id, id, display_name } = await this.request<Profile>('me', 'GET', undefined, token);
+    return { account_id, id, display_name };
   }
 
   private async pages<T>(path: string) {
@@ -201,6 +207,18 @@ export class Spotify implements MusicService {
 
   async likedCount() {
     return (await this.request<Page<unknown>>('me/tracks?limit=1')).total;
+  }
+
+  async playbackToken() {
+    const token = await this.token();
+    if (!hasPlayback(token)) throw new Failure('Enable browser playback to continue.', 403);
+    return token.access_token;
+  }
+
+  async startPlayback(device: string, uri: string) {
+    const token = await this.token();
+    if (!hasPlayback(token)) throw new Failure('Enable browser playback to continue.', 403);
+    await this.request(`me/player/play?${new URLSearchParams({ device_id: device })}`, 'PUT', { uris: [uri] });
   }
 
   async search(query: string) {

@@ -6,7 +6,7 @@ import { z } from 'zod';
 import type { ImportDraft, Review } from '../model.ts';
 import { classify, readCsv, unmatchedCsv, youtubeMetadata } from './import.ts';
 import { Operations, type Job } from './operations.ts';
-import { Failure, Spotify, type MusicService, type Profile, type Token } from './spotify.ts';
+import { Failure, Spotify, hasPlayback, playbackScopes, type MusicService, type Profile, type Token } from './spotify.ts';
 import { Store } from './store.ts';
 
 const id = z.string().regex(/^[a-zA-Z0-9-]{1,100}$/);
@@ -21,7 +21,7 @@ export function createApp({ store, clientId, origin, service, assets }: {
   const spotify = new Spotify(store, clientId, origin + '/auth/spotify/callback');
   const music = service ?? spotify;
   const operations = new Operations(store, music);
-  const attempts = new Map<string, { verifier: string; expires: number; write: boolean }>();
+  const attempts = new Map<string, { verifier: string; expires: number; write: boolean; playback: boolean; review?: string }>();
   const matching = new Set<string>();
   let likedCache: Awaited<ReturnType<MusicService['liked']>> = [];
   let likedRead = '';
@@ -48,13 +48,18 @@ export function createApp({ store, clientId, origin, service, assets }: {
 
   app.get('/auth/spotify', async (request, reply) => {
     if (!clientId) throw new Failure('Set SPOTIFY_CLIENT_ID in .env, then restart the app.');
-    const write = z.object({ unlike: z.literal('1').optional() }).parse(request.query).unlike === '1';
+    const { unlike, playback: enablePlayback, review } = z.object({
+      unlike: z.literal('1').optional(), playback: z.literal('1').optional(), review: z.uuid().optional(),
+    }).parse(request.query);
+    const write = unlike === '1';
+    const playback = enablePlayback === '1';
     for (const [key, attempt] of attempts) if (attempt.expires < Date.now()) attempts.delete(key);
     const state = randomBytes(32).toString('base64url');
     const verifier = randomBytes(48).toString('base64url');
-    attempts.set(state, { verifier, expires: Date.now() + 10 * 60_000, write });
+    attempts.set(state, { verifier, expires: Date.now() + 10 * 60_000, write, playback, review });
     const scope = ['playlist-read-private', 'playlist-read-collaborative', 'playlist-modify-public', 'playlist-modify-private', 'user-library-read'];
     if (write || store.get<Token>('token')?.scope.split(' ').includes('user-library-modify')) scope.push('user-library-modify');
+    if (playback || hasPlayback(store.get<Token>('token'))) scope.push(...playbackScopes);
     const params = new URLSearchParams({
       response_type: 'code', client_id: clientId, state, redirect_uri: spotify.callback, scope: scope.join(' '),
       code_challenge_method: 'S256', code_challenge: createHash('sha256').update(verifier).digest('base64url'),
@@ -69,9 +74,14 @@ export function createApp({ store, clientId, origin, service, assets }: {
     const attempt = query.state && cookie === query.state ? attempts.get(query.state) : undefined;
     reply.header('Set-Cookie', 'spotify_state=; HttpOnly; SameSite=Lax; Path=/auth/spotify/callback; Max-Age=0');
     inFlight.add(request.id);
-    const back = attempt?.write ? '/history' : '/';
+    const back = new URL(attempt?.playback ? '/review' : attempt?.write ? '/history' : '/', origin);
+    if (attempt?.playback && attempt.review) back.searchParams.set('draft', attempt.review);
+    const redirect = (error?: string) => {
+      if (error) back.searchParams.set('auth', error);
+      return reply.redirect(back.pathname + back.search);
+    };
     if (query.state && attempt) attempts.delete(query.state);
-    if (!attempt || attempt.expires < Date.now() || !query.code) return reply.redirect(back + '?auth=denied');
+    if (!attempt || attempt.expires < Date.now() || !query.code) return redirect('denied');
     try {
       if (operations.busy) throw new Failure('Wait for the current operation before reconnecting.', 409);
       const token = await spotify.exchange({
@@ -79,12 +89,12 @@ export function createApp({ store, clientId, origin, service, assets }: {
       });
       const profile = await spotify.profile(token);
       const existing = store.get<Profile>('profile');
-      if (!profile.account_id || (existing && existing.account_id !== profile.account_id)) return reply.redirect(back + '?auth=account');
+      if (!profile.account_id || (existing && existing.account_id !== profile.account_id)) return redirect('account');
       store.put('profile', profile);
       store.put('token', token);
-      return reply.redirect(back);
+      return redirect();
     } catch {
-      return reply.redirect(back + '?auth=failed');
+      return redirect('failed');
     }
   });
 
@@ -92,7 +102,7 @@ export function createApp({ store, clientId, origin, service, assets }: {
     const token = store.get<Token>('token');
     const profile = store.get<Profile>('profile');
     return { configured: Boolean(clientId || service), connected: Boolean(token && profile), account: profile?.display_name ?? profile?.id,
-      canUnlike: Boolean(service || token?.scope.split(' ').includes('user-library-modify')) };
+      canPlay: hasPlayback(token), canUnlike: Boolean(service || token?.scope.split(' ').includes('user-library-modify')) };
   });
   app.addHook('preHandler', async request => {
     if (request.url.startsWith('/api/') && !['/api/status', '/api/disconnect', '/api/history'].includes(request.url)) inFlight.add(request.id);
@@ -108,6 +118,15 @@ export function createApp({ store, clientId, origin, service, assets }: {
     likedRead = '';
     return { ok: true };
   });
+  app.post('/api/playback/token', async () => ({ token: await spotify.playbackToken() }));
+  app.post('/api/playback/start', async request => {
+    const { device, uri } = z.object({
+      device: z.string().regex(/^[A-Za-z0-9_-]{1,100}$/),
+      uri: z.string().regex(/^spotify:(track|episode):[A-Za-z0-9]{1,100}$/),
+    }).parse(request.body);
+    await spotify.startPlayback(device, uri);
+    return { ok: true };
+  });
   app.get('/api/playlists', () => music.playlists());
   app.get('/api/liked/count', async () => ({ count: await music.likedCount() }));
   app.get('/api/liked', async () => {
@@ -116,7 +135,7 @@ export function createApp({ store, clientId, origin, service, assets }: {
     return { tracks: likedCache, read: likedRead };
   });
   app.get('/api/history', () => ({
-    reviews: store.list<Review>('review').map(({ id, source, decisions, closed }) =>
+    reviews: store.list<Review>('review').filter(review => review.source.playlist.access === 'owned').map(({ id, source, decisions, closed }) =>
       ({ id, playlist: source.playlist, total: source.tracks.length, reviewed: Object.keys(decisions).length, closed })),
     imports: store.list<ImportDraft>('import').map(({ id, rows }) => ({ id, count: rows.length })),
     operations: store.list<Job>('operation').filter(job => job.status !== 'preview').map(job => operations.public(operations.get(job.id))),
@@ -124,14 +143,16 @@ export function createApp({ store, clientId, origin, service, assets }: {
 
   const getReview = (key: string) => {
     const draft = store.get<Review>('review:' + key);
-    if (!draft) throw new Failure('Review not found.', 404);
+    if (!draft || draft.source.playlist.access !== 'owned') throw new Failure('Review not found.', 404);
     return draft;
   };
   app.post('/api/reviews', async request => {
     const body = z.object({ playlist: id, fresh: z.boolean().optional() }).parse(request.body);
-    const existing = store.list<Review>('review').find(review => review.source.playlist.id === body.playlist && !review.closed);
+    const existing = store.list<Review>('review').find(review => review.source.playlist.id === body.playlist && review.source.playlist.access === 'owned' && !review.closed);
     if (existing && !body.fresh) return existing;
-    const draft: Review = { id: randomUUID(), version: 0, source: await music.state(body.playlist), decisions: {}, undo: [], cursor: 0, closed: false };
+    const source = await music.state(body.playlist);
+    if (source.playlist.access !== 'owned') throw new Failure('Choose a playlist you own to review.', 403);
+    const draft: Review = { id: randomUUID(), version: 0, source, decisions: {}, undo: [], cursor: 0, closed: false };
     store.put('review:' + draft.id, draft);
     return draft;
   });

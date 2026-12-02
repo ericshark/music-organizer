@@ -1,6 +1,7 @@
+import { createApp } from '../src/server/app.ts';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { Spotify } from '../src/server/spotify.ts';
+import { Spotify, playbackScopes, type Token } from '../src/server/spotify.ts';
 import { testStore } from './fake.ts';
 
 test('Spotify adapter reads Development Mode playlist pages and writes URI batches to /items', async t => {
@@ -28,4 +29,32 @@ test('Spotify adapter reads Development Mode playlist pages and writes URI batch
   assert.deepEqual(state.tracks.map(item => [item.title, item.available]), [['First', true], ['Unavailable item', false]]);
   assert.equal(state.tracks[0].original, 'spotify:track:ORIGINAL');
   assert.equal(await spotify.remove('id', ['spotify:track:ORIGINAL'], state.snapshot), 'snapshot2');
+});
+
+test('opt-in browser playback exposes only the access token and starts the chosen track on the requested device', async t => {
+  const origin = 'http://127.0.0.1:8787';
+  const store = testStore();
+  const app = createApp({ store, clientId: 'fixture', origin });
+  t.after(() => app.close());
+  const headers = { host: '127.0.0.1:8787', origin };
+  const request = { method: 'POST' as const, url: '/api/playback/token', headers };
+  assert.equal((await app.inject(request)).statusCode, 403);
+  const scopes = await app.inject({ url: '/auth/spotify?playback=1', headers });
+  const authorize = new URL(scopes.headers.location!);
+  assert.ok(playbackScopes.every(scope => authorize.searchParams.get('scope')?.split(' ').includes(scope)));
+
+  const token = store.get<Token>('token')!;
+  store.put('token', { ...token, scope: playbackScopes.join(' '), refresh_token: 'never-send-to-browser' });
+  assert.equal((await app.inject({ ...request, headers: { ...headers, origin: 'https://elsewhere.invalid' } })).statusCode, 403);
+  assert.deepEqual((await app.inject(request)).json(), { token: 'fixture' });
+  t.mock.method(globalThis, 'fetch', async (url: URL, options: RequestInit) => {
+    assert.equal(url.href, 'https://api.spotify.com/v1/me/player/play?device_id=browser-device');
+    assert.equal(options.method, 'PUT');
+    assert.deepEqual(JSON.parse(String(options.body)), { uris: ['spotify:track:ABC'] });
+    return new Response(null, { status: 204 });
+  });
+  const result = await app.inject({
+    method: 'POST', url: '/api/playback/start', headers, payload: { device: 'browser-device', uri: 'spotify:track:ABC' },
+  });
+  assert.equal(result.statusCode, 200, result.body);
 });

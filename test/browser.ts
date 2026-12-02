@@ -1,11 +1,15 @@
 import assert from 'node:assert/strict';
 import { chromium, expect } from '@playwright/test';
 import { createApp } from '../src/server/app.ts';
+import { playbackScopes, type Token } from '../src/server/spotify.ts';
 import { FakeSpotify, testStore } from './fake.ts';
 
 const origin = 'http://127.0.0.1:8788';
 const service = new FakeSpotify();
-const app = createApp({ store: testStore(), clientId: 'fixture', origin, service, assets: 'dist' });
+service.insert('followed', 'Followed playlist').access = 'followed';
+service.insert('collaborative', 'Someone else’s playlist').access = 'collaborative';
+const store = testStore();
+const app = createApp({ store, clientId: 'fixture', origin, service, assets: 'dist' });
 await app.listen({ host: '127.0.0.1', port: 8788 });
 try {
   const browser = await chromium.launch({ headless: true });
@@ -16,12 +20,67 @@ try {
     await page.goto(origin);
     await expect(page.getByRole('heading', { name: 'Make room for what you play.' })).toBeVisible();
     await page.getByRole('link', { name: 'Review a playlist', exact: true }).click();
-    await page.getByRole('button', { name: 'Listening queue', exact: true }).click();
+    const library = page.getByRole('heading', { name: 'Your playlists', exact: true });
+    await expect(library).toBeVisible();
+    await expect(page.getByText('Followed playlist')).toHaveCount(0);
+    await expect(page.getByText('Someone else’s playlist')).toHaveCount(0);
+    const card = page.getByRole('button', { name: /^Listening queue \d+ tracks$/ });
+    await card.locator('.art').click();
     await expect(page.getByRole('table')).toBeVisible();
     await page.route('https://open.spotify.com/embed/**', route => route.fulfill({ body: 'Spotify embed fixture' }));
     await page.getByRole('button', { name: 'Play Track 1', exact: true }).click();
     await expect(page.locator('iframe[title="Spotify player for Track 1"]')).toHaveAttribute('src', 'https://open.spotify.com/embed/track/T1');
     await expect(page.getByRole('link', { name: 'Open Spotify desktop' })).toHaveAttribute('href', 'spotify:track:T1');
+    await page.getByRole('button', { name: 'Close player' }).click();
+
+    const previousToken = store.get<Token>('token')!;
+    store.put('token', { ...previousToken, scope: [previousToken.scope, ...playbackScopes].join(' ') });
+    await page.route('https://sdk.scdn.co/spotify-player.js', route => route.fulfill({
+      contentType: 'application/javascript',
+      body: `
+        window.Spotify = { Player: class {
+          listeners = {};
+          addListener(event, callback) { this.listeners[event] = callback; }
+          constructor(options) { this.options = options; }
+          async connect() {
+            this.options.getOAuthToken(token => {
+              if (token === 'fixture') this.listeners.ready({ device_id: 'fixture-device' });
+            });
+            window.testSpotifyStart = uri => {
+              this.uri = uri;
+              this.notify(false);
+            };
+            return true;
+          }
+          notify(paused) { this.listeners.player_state_changed({ paused, track_window: { current_track: { uri: this.uri } } }); }
+          disconnect() {}
+          async activateElement() { document.documentElement.dataset.activated = 'true'; }
+          async setVolume(volume) { document.documentElement.dataset.volume = String(volume); }
+          async pause() { this.notify(true); }
+          async resume() { this.notify(false); }
+        } };
+        window.onSpotifyWebPlaybackSDKReady();
+      `,
+    }));
+    await page.route('**/api/playback/start', async route => {
+      const payload = route.request().postDataJSON() as { uri: string; device: string };
+      assert.deepEqual(payload, { uri: 'spotify:track:T1', device: 'fixture-device' });
+      assert.equal(await page.locator('html').getAttribute('data-activated'), 'true');
+      await route.fulfill({ json: { ok: true } });
+      await page.evaluate(uri => (window as unknown as { testSpotifyStart: (uri: string) => void }).testSpotifyStart(uri), payload.uri);
+    });
+    await page.reload();
+    await page.getByRole('button', { name: 'Play Track 1', exact: true }).click();
+    await expect(page.getByRole('button', { name: 'Pause playback' })).toBeEnabled();
+    const volume = page.getByRole('slider', { name: 'Volume' });
+    await volume.press('ArrowRight');
+    await expect(page.locator('html')).toHaveAttribute('data-volume', '0.66');
+    await page.getByRole('button', { name: 'Mute', exact: true }).click();
+    await expect(volume).toHaveValue('0');
+    await page.getByRole('button', { name: 'Unmute', exact: true }).click();
+    await expect(volume).toHaveValue('66');
+    await page.getByRole('button', { name: 'Pause playback' }).click();
+    await expect(page.getByRole('button', { name: 'Resume playback' })).toBeEnabled();
     await page.getByRole('button', { name: 'Close player' }).click();
     await page.getByRole('button', { name: 'Track-by-track review' }).click();
     await page.locator('body').click({ position: { x: 1, y: 1 } });
@@ -86,7 +145,7 @@ try {
     await expect(page.getByText('2 selected · 1 matched · 0 pending')).toBeVisible();
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 390);
     await page.getByRole('link', { name: 'Review', exact: true }).click();
-    await page.getByRole('button', { name: 'Listening queue', exact: true }).click();
+    await page.getByRole('button', { name: /^Listening queue \d+ tracks$/ }).click();
     await expect(page.getByRole('table')).toBeVisible();
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 390);
     assert.deepEqual(errors, []);
