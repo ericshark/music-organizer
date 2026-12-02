@@ -7,6 +7,21 @@ export class Failure extends Error {
   }
 }
 
+class MissingPlaybackDevice extends Error {}
+
+async function waitForPlaybackDevice(request: () => Promise<unknown>) {
+  for (const delay of [0, 250, 600]) {
+    if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+    try {
+      await request();
+      return;
+    } catch (error) {
+      if (!(error instanceof MissingPlaybackDevice)) throw error;
+    }
+  }
+  throw new MissingPlaybackDevice();
+}
+
 export type Profile = { account_id: string; id: string; display_name?: string };
 export const playbackScopes = ['streaming', 'user-read-email', 'user-read-private', 'user-modify-playback-state'];
 export function hasPlayback(token?: Token) {
@@ -140,6 +155,15 @@ export class Spotify implements MusicService {
         if (attempt < 2) continue;
         throw new Failure('Spotify is rate limiting requests. Try again later.', 429);
       }
+      if (response.status === 404 && (url.pathname === '/v1/me/player' || url.pathname === '/v1/me/player/play')) {
+        const data = await response.json().catch(() => null);
+        const reason = data?.error?.reason;
+        const message = data?.error?.message;
+        const missingDevice = (typeof reason === 'string' && ['NO_ACTIVE_DEVICE', 'DEVICE_NOT_FOUND', 'UNKNOWN_DEVICE'].includes(reason))
+          || (typeof message === 'string' && /no active device|device not found|device (?:is )?unavailable/i.test(message));
+        if (missingDevice) throw new MissingPlaybackDevice();
+        throw new Failure('Spotify could not find this track for browser playback. Try opening it in Spotify.', 404);
+      }
       if (response.status === 403) throw new Failure('Spotify denied access. Check playlist access, app permissions, or the Developer Dashboard allowlist.', 403);
       if (!response.ok) throw new Failure(`Spotify returned HTTP ${response.status}.`, response.status, write && response.status >= 500);
       try {
@@ -218,7 +242,19 @@ export class Spotify implements MusicService {
   async startPlayback(device: string, uri: string) {
     const token = await this.token();
     if (!hasPlayback(token)) throw new Failure('Enable browser playback to continue.', 403);
-    await this.request(`me/player/play?${new URLSearchParams({ device_id: device })}`, 'PUT', { uris: [uri] });
+    const play = () => this.request(`me/player/play?${new URLSearchParams({ device_id: device })}`, 'PUT', { uris: [uri] });
+    try {
+      await play();
+    } catch (error) {
+      if (!(error instanceof MissingPlaybackDevice)) throw error;
+      try {
+        await waitForPlaybackDevice(() => this.request('me/player', 'PUT', { device_ids: [device], play: false }));
+        await waitForPlaybackDevice(play);
+      } catch (retryError) {
+        if (!(retryError instanceof MissingPlaybackDevice)) throw retryError;
+        throw new Failure('Spotify could not reach this browser player. Reload the playlist to reconnect or open the track in Spotify.', 409);
+      }
+    }
   }
 
   async search(query: string) {

@@ -169,79 +169,90 @@ export function ReviewPage({ playlists, initial, canPlay, onPreview, modal }: {
     });
   }
   const trackWaiting = canPlay && !playback.ready && !playback.fallback;
-  return <div className="review-studio">
+  return <div className="review-studio playlist-detail">
     <a className="back" href="/review"><ArrowLeft size={16} /> Your playlists</a>
-    <header className="playlist-masthead">
-      <Artwork src={review.source.playlist.artwork} href={review.source.playlist.url} size="large" />
-      <div><h1>{review.source.playlist.name}</h1><p>{tracks.length} {tracks.length === 1 ? 'track' : 'tracks'}{review.closed ? ' · Reviewed' : ''}</p></div>
-    </header>
     <ErrorNote error={action.error} />
     {action.error && <button className="secondary recovery" disabled={action.busy} onClick={() => open(review.source.playlist.id, false, true)}>Start fresh review</button>}
-    <div className="review-footer">
-      <button className="secondary" onClick={() => setFocused(!focused)}><ListMusic size={18} /> {focused ? 'Playlist view' : 'Track-by-track review'}</button>
-      {counts.remove > 0 && <button className="secondary" disabled={action.busy || review.closed}
-        onClick={() => void action.run(async () => onPreview(await api('/reviews/' + review.id + '/preview', 'POST')))}>Preview marked removals <ArrowRight size={17} /></button>}
+    <div className="playlist-board">
+      <header className="playlist-context">
+        <Artwork src={review.source.playlist.artwork} href={review.source.playlist.url} size="large" />
+        <div className="playlist-context-detail">
+          <h1>{review.source.playlist.name}</h1>
+          <p>{tracks.length} {tracks.length === 1 ? 'track' : 'tracks'}{review.closed ? ' · Reviewed' : ''}</p>
+          <div className="playlist-view-options">
+            <button className="secondary" onClick={() => setFocused(!focused)}><ListMusic size={17} /> {focused ? 'Playlist view' : 'Track-by-track review'}</button>
+            {counts.remove > 0 && <button className="secondary" disabled={action.busy || review.closed}
+              onClick={() => void action.run(async () => onPreview(await api('/reviews/' + review.id + '/preview', 'POST')))}>Preview marked removals <ArrowRight size={17} /></button>}
+          </div>
+        </div>
+      </header>
+      <div className="playlist-work">
+        {focused && <><section className="panel review-progress">
+          <div><strong>{reviewed} of {tracks.length} reviewed</strong><small>{tracks.length - reviewed} remaining · {counts.skip} to revisit</small></div>
+          <progress aria-label="Review progress" max={tracks.length || 1} value={reviewed} />
+        </section>
+        {current ? <section className="panel listening">
+          <Artwork src={current.artwork} href={current.url} size="large" />
+          <div className="now">
+            <div className="position">Track {review.cursor + 1} of {tracks.length}{review.decisions[review.cursor] ? ` · ${review.decisions[review.cursor]}` : ''}</div>
+            <h2>{current.title}</h2>
+            <p className="artist">{current.artist || 'Artist unavailable'}</p>
+            <p className="muted">{[current.album, duration(current.duration)].filter(Boolean).join(' · ')}</p>
+            {duplicateCounts.get(current.original ?? current.uri ?? '')! > 1 && <p className="tag">Repeated track</p>}
+            {(alternateCounts.get(alternateKey(current.title, current.artist))?.size ?? 0) > 1 && <p className="tag">Possible alternate version</p>}
+            <SpotifyLink url={current.url} />
+            <div className="decisions">{choices.map(({ decision, name, key, Icon }) =>
+              <button className={'decision ' + decision} disabled={action.busy || review.closed} key={key} onClick={() => decide(decision)}>
+                <Icon size={19} /> {name} <kbd>{key}</kbd>
+              </button>)}</div>
+            <div className="review-nav">
+              <button className="icon" disabled={action.busy || review.closed || review.cursor === 0} aria-label="Previous track" onClick={() => change({ cursor: review.cursor - 1 })}><ArrowLeft /></button>
+              <button className="icon" disabled={action.busy || review.closed || review.cursor >= tracks.length - 1} aria-label="Next track" onClick={() => change({ cursor: review.cursor + 1 })}><ArrowRight /></button>
+              <button className="secondary" disabled={action.busy || review.closed || !review.undoCount} onClick={() => change({ undo: true })}><RotateCcw size={16} /> Undo <kbd>U</kbd></button>
+            </div>
+          </div>
+        </section> : <p className="notice">This playlist is empty.</p>}
+        </>}
+        <section className="panel playlist-tracks" aria-label="Playlist tracks">
+          <div className="playlist-list-heading">
+            <h2>Tracks</h2>
+            {trackWaiting && <small role="status">Connecting Spotify player…</small>}
+            {!canPlay && playing === undefined && <a className="external playback-setup" href={enableUrl}><Headphones size={17} /> Enable browser playback</a>}
+          </div>
+          <div className="toolbar playlist-tools"><label className="track-search">Search tracks
+            <span><Search size={17} aria-hidden="true" /><input value={query} placeholder="Title, artist, or album" onChange={event => setQuery(event.target.value)} /></span></label>
+            <label>Decision<select value={filter} onChange={event => setFilter(event.target.value)}>{['all', 'keep', 'remove', 'skip', 'unreviewed'].map(value =>
+              <option key={value} value={value}>{value === 'all' ? 'All decisions' : value}</option>)}</select></label>
+            <label>Sort<select value={sort} onChange={event => setSort(event.target.value)}><option value="order">Playlist order</option><option value="title">Title</option><option value="artist">Artist</option></select></label>
+          </div>
+          <div className="toolbar bulk-toolbar">
+            <label className="check"><input type="checkbox" disabled={!rows.length || review.closed}
+              checked={Boolean(rows.length) && rows.every(row => selected.has(row.index))}
+              onChange={event => select(rows.map(row => row.index), event.target.checked)} /> Select all results</label>
+            <span className="muted" aria-live="polite">{selected.size} selected</span>
+            {selected.size > 0 && <button className="secondary" onClick={() => setSelected(new Set())}>Clear selection</button>}
+            <div className="bulk-actions">
+              <button className="secondary" disabled={action.busy || review.closed || !selected.size}
+                onClick={() => { setDestination({ name: '' }); setChoosingDestination(true); }}><ArrowRightLeft size={16} /> Move to playlist</button>
+              <button className="danger" disabled={action.busy || review.closed || !selected.size}
+                onClick={() => previewSelection()}><Trash2 size={16} /> Remove selected</button>
+            </div>
+          </div>
+          <div className="table-wrap"><table><thead><tr>
+            <th scope="col">Select</th><th scope="col">Play</th><th scope="col">Track</th><th scope="col">Album</th><th scope="col">Time</th><th scope="col">Decision</th>
+          </tr></thead><tbody>{rows.map(({ track, index }) => <tr key={index} data-selected={selected.has(index)} data-playing={playing === index}>
+            <td><input type="checkbox" aria-label={`Select ${track.title} at ${index + 1}`} disabled={review.closed} checked={selected.has(index)}
+              onChange={event => select([index], event.target.checked)} /></td>
+            <td><button className="icon track-play" disabled={!track.available || !spotifyTrack(track) || trackWaiting}
+              title={!track.available || !spotifyTrack(track) ? 'Unavailable for browser playback' : undefined}
+              aria-label={`Play ${track.title}`} aria-pressed={playing === index} onClick={() => playTrack(track, index)}><Play size={16} /></button></td>
+            <td><TrackName track={track} /></td><td>{track.album}</td><td>{duration(track.duration)}</td>
+            <td>{review.decisions[index] ?? '—'}{(duplicateCounts.get(track.original ?? track.uri ?? '') ?? 0) > 1 && <small>Repeated track</small>}</td>
+          </tr>)}</tbody></table></div>
+          {!rows.length && <p className="empty">{tracks.length ? 'No tracks match these filters.' : 'This playlist is empty.'}</p>}
+        </section>
+      </div>
     </div>
-    {focused && <><section className="panel review-progress">
-      <div><strong>{reviewed} of {tracks.length} reviewed</strong><small>{tracks.length - reviewed} remaining · {counts.skip} to revisit</small></div>
-      <progress aria-label="Review progress" max={tracks.length || 1} value={reviewed} />
-    </section>
-    {current ? <section className="panel listening">
-      <Artwork src={current.artwork} href={current.url} size="large" />
-      <div className="now">
-        <div className="position">Track {review.cursor + 1} of {tracks.length}{review.decisions[review.cursor] ? ` · ${review.decisions[review.cursor]}` : ''}</div>
-        <h2>{current.title}</h2>
-        <p className="artist">{current.artist || 'Artist unavailable'}</p>
-        <p className="muted">{[current.album, duration(current.duration)].filter(Boolean).join(' · ')}</p>
-        {duplicateCounts.get(current.original ?? current.uri ?? '')! > 1 && <p className="tag">Repeated track</p>}
-        {(alternateCounts.get(alternateKey(current.title, current.artist))?.size ?? 0) > 1 && <p className="tag">Possible alternate version</p>}
-        <SpotifyLink url={current.url} />
-        <div className="decisions">{choices.map(({ decision, name, key, Icon }) =>
-          <button className={'decision ' + decision} disabled={action.busy || review.closed} key={key} onClick={() => decide(decision)}>
-            <Icon size={19} /> {name} <kbd>{key}</kbd>
-          </button>)}</div>
-        <div className="review-nav">
-          <button className="icon" disabled={action.busy || review.closed || review.cursor === 0} aria-label="Previous track" onClick={() => change({ cursor: review.cursor - 1 })}><ArrowLeft /></button>
-          <button className="icon" disabled={action.busy || review.closed || review.cursor >= tracks.length - 1} aria-label="Next track" onClick={() => change({ cursor: review.cursor + 1 })}><ArrowRight /></button>
-          <button className="secondary" disabled={action.busy || review.closed || !review.undoCount} onClick={() => change({ undo: true })}><RotateCcw size={16} /> Undo <kbd>U</kbd></button>
-        </div>
-      </div>
-    </section> : <p className="notice">This playlist is empty.</p>}
-    </>}
-    <section className="panel playlist-tracks">
-      <div className="toolbar playlist-tools"><label className="track-search">Search tracks
-        <span><Search size={17} aria-hidden="true" /><input value={query} placeholder="Title, artist, or album" onChange={event => setQuery(event.target.value)} /></span></label>
-        <label>Decision<select value={filter} onChange={event => setFilter(event.target.value)}>{['all', 'keep', 'remove', 'skip', 'unreviewed'].map(value =>
-          <option key={value} value={value}>{value === 'all' ? 'All decisions' : value}</option>)}</select></label>
-        <label>Sort<select value={sort} onChange={event => setSort(event.target.value)}><option value="order">Playlist order</option><option value="title">Title</option><option value="artist">Artist</option></select></label>
-        {!canPlay && playing === undefined && <a className="secondary playback-setup" href={enableUrl}><Headphones size={17} /> Enable browser playback</a>}
-        {trackWaiting && <small role="status">Connecting Spotify player…</small>}
-      </div>
-      <div className="toolbar bulk-toolbar">
-        <label className="check"><input type="checkbox" disabled={!rows.length || review.closed}
-          checked={Boolean(rows.length) && rows.every(row => selected.has(row.index))}
-          onChange={event => select(rows.map(row => row.index), event.target.checked)} /> Select all results</label>
-        <span className="muted" aria-live="polite">{selected.size} selected</span>
-        {selected.size > 0 && <button className="secondary" onClick={() => setSelected(new Set())}>Clear selection</button>}
-        <div className="bulk-actions">
-          <button className="secondary" disabled={action.busy || review.closed || !selected.size}
-            onClick={() => { setDestination({ name: '' }); setChoosingDestination(true); }}><ArrowRightLeft size={16} /> Move to playlist</button>
-          <button className="danger" disabled={action.busy || review.closed || !selected.size}
-            onClick={() => previewSelection()}><Trash2 size={16} /> Remove selected</button>
-        </div>
-      </div>
-      <div className="table-wrap"><table><thead><tr>
-        <th scope="col">Select</th><th scope="col">Play</th><th scope="col">Track</th><th scope="col">Album</th><th scope="col">Time</th><th scope="col">Decision</th>
-      </tr></thead><tbody>{rows.map(({ track, index }) => <tr key={index} data-selected={selected.has(index)} data-playing={playing === index}>
-        <td><input type="checkbox" aria-label={`Select ${track.title} at ${index + 1}`} disabled={review.closed} checked={selected.has(index)}
-          onChange={event => select([index], event.target.checked)} /></td>
-        <td><button className="icon track-play" disabled={!spotifyTrack(track) || trackWaiting}
-          aria-label={`Play ${track.title}`} aria-pressed={playing === index} onClick={() => playTrack(track, index)}><Play size={16} /></button></td>
-        <td><TrackName track={track} /></td><td>{track.album}</td><td>{duration(track.duration)}</td>
-        <td>{review.decisions[index] ?? '—'}{(duplicateCounts.get(track.original ?? track.uri ?? '') ?? 0) > 1 && <small>Repeated track</small>}</td>
-      </tr>)}</tbody></table></div>
-      {!rows.length && <p className="empty">{tracks.length ? 'No tracks match these filters.' : 'This playlist is empty.'}</p>}
-    </section>
     {playing !== undefined && tracks[playing] && <PlaylistPlayer track={tracks[playing]} enabled={canPlay} enableUrl={enableUrl}
       playback={playback} close={() => { playback.close(); setPlaying(undefined); }} />}
     {choosingDestination && <Dialog title={`Move ${selected.size} ${selected.size === 1 ? 'track' : 'tracks'}`} onClose={() => setChoosingDestination(false)}>

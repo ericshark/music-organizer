@@ -58,3 +58,38 @@ test('opt-in browser playback exposes only the access token and starts the chose
   });
   assert.equal(result.statusCode, 200, result.body);
 });
+
+test('playback activates the browser device and retries when Spotify reports no active device', async t => {
+  const store = testStore();
+  t.after(() => store.db.close());
+  const token = store.get<Token>('token')!;
+  store.put('token', { ...token, scope: playbackScopes.join(' ') });
+  const player = new Spotify(store, 'fixture', 'http://127.0.0.1:8787/auth/spotify/callback');
+  const requests: { path: string; body: unknown }[] = [];
+  t.mock.method(globalThis, 'fetch', async (url: URL, init: RequestInit) => {
+    requests.push({ path: url.pathname + url.search, body: JSON.parse(String(init.body)) });
+    if (requests.length === 1) return Response.json({
+      error: { status: 404, message: 'Player command failed: No active device found', reason: 'NO_ACTIVE_DEVICE' },
+    }, { status: 404 });
+    return new Response(null, { status: 204 });
+  });
+  await player.startPlayback('browser-device', 'spotify:track:ABC');
+  assert.deepEqual(requests, [
+    { path: '/v1/me/player/play?device_id=browser-device', body: { uris: ['spotify:track:ABC'] } },
+    { path: '/v1/me/player', body: { device_ids: ['browser-device'], play: false } },
+    { path: '/v1/me/player/play?device_id=browser-device', body: { uris: ['spotify:track:ABC'] } },
+  ]);
+});
+
+test('an unavailable track does not transfer Spotify playback devices', async t => {
+  const store = testStore();
+  t.after(() => store.db.close());
+  const token = store.get<Token>('token')!;
+  store.put('token', { ...token, scope: playbackScopes.join(' ') });
+  const player = new Spotify(store, 'fixture', 'http://127.0.0.1:8787/auth/spotify/callback');
+  const fetchMock = t.mock.method(globalThis, 'fetch', async () => Response.json({
+    error: { status: 404, message: 'Track not found' },
+  }, { status: 404 }));
+  await assert.rejects(player.startPlayback('browser-device', 'spotify:track:ABC'), /could not find this track/);
+  assert.equal(fetchMock.mock.callCount(), 1);
+});
