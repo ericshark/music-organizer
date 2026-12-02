@@ -2,11 +2,13 @@ import { useEffect, useRef, useState } from 'react';
 import { ArrowRight, Download } from 'lucide-react';
 import type { ImportDraft, ImportRow, Operation, Playlist } from '../model.ts';
 import { api, DestinationPicker, Dialog, downloadCsv, duration, ErrorNote, PageTitle, TrackName, useAction, type Destination } from './ui.tsx';
+import { ProgressCard } from './operations.tsx';
 
 const labels = { pending: 'Pending', matched: 'Matched', review: 'Needs review', missing: 'Not found', skipped: 'Skipped' };
 
-export function TransferPage({ playlists, initial, onPreview }: {
+export function TransferPage({ playlists, initial, onPreview, active: running, onViewActive, onDismissActive }: {
   playlists: Playlist[]; initial: URLSearchParams; onPreview: (operation: Operation) => void;
+  active?: Operation; onViewActive: () => void; onDismissActive: () => void;
 }) {
   const [draft, setDraft] = useState<ImportDraft>();
   const [destination, setDestination] = useState<Destination>({ name: '' });
@@ -14,6 +16,7 @@ export function TransferPage({ playlists, initial, onPreview }: {
   const [active, setActive] = useState<number>();
   const [query, setQuery] = useState('');
   const [file, setFile] = useState<File>();
+  const [saved, setSaved] = useState<{ id: string; count: number }[]>([]);
   const action = useAction();
   const stop = useRef(false);
   const mounted = useRef(true);
@@ -21,6 +24,7 @@ export function TransferPage({ playlists, initial, onPreview }: {
     mounted.current = true;
     const key = initial.get('draft');
     if (key) void action.run(async () => setDraft(await api('/imports/' + key)));
+    else void api<{ id: string; count: number }[]>('/imports').then(setSaved).catch(() => {});
     return () => { mounted.current = false; stop.current = true; };
   }, []);
 
@@ -71,6 +75,7 @@ export function TransferPage({ playlists, initial, onPreview }: {
 
   return <>
     <PageTitle title="Transfer from YouTube Music">Import a track list, check the matches, and add the approved songs to Spotify.</PageTitle>
+    {running && <ProgressCard operation={running} onView={onViewActive} onDismiss={onDismissActive} />}
     {!focused && <ErrorNote error={action.error} />}
     {!draft ? <section className="panel import-panel">
       <h2>Import a track list</h2>
@@ -78,6 +83,9 @@ export function TransferPage({ playlists, initial, onPreview }: {
       <label>Track list CSV<input type="file" accept=".csv,text/csv" onChange={event => setFile(event.target.files?.[0])} /></label>
       <div className="actions"><button className="primary" disabled={!file || action.busy} onClick={importFile}>Load track list</button>
         <button className="secondary" onClick={downloadCsv}><Download size={17} /> Download CSV template</button></div>
+      {saved.length > 0 && <div className="saved-imports"><h2>Recent imports</h2>
+        {saved.map(item => <div className="library-row" key={item.id}><div className="grow"><strong>YouTube Music import</strong><small>{item.count} tracks</small></div>
+          <a className="secondary" href={'/transfer?draft=' + item.id}>Open import</a></div>)}</div>}
     </section> : <>
       {draft.errors.length > 0 && <details className="notice"><summary>{draft.errors.length} invalid rows excluded</summary><ul>{draft.errors.map(error => <li key={error}>{error}</li>)}</ul></details>}
       <section className="panel">

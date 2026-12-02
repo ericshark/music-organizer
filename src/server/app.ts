@@ -30,9 +30,11 @@ export function createApp({ store, clientId, origin, service, assets, settleDela
   const owned = new URL(origin).host;
 
   app.addHook('onRequest', async (request, reply) => {
-    reply.header('X-Content-Type-Options', 'nosniff').header('Referrer-Policy', 'no-referrer')
+    const apiOrAuth = request.url.startsWith('/api/') || request.url.startsWith('/auth/');
+    reply.header('X-Content-Type-Options', 'nosniff')
+      .header('Referrer-Policy', apiOrAuth ? 'no-referrer' : 'strict-origin-when-cross-origin')
       .header('X-Frame-Options', 'DENY');
-    if (request.url.startsWith('/api/') || request.url.startsWith('/auth/')) reply.header('Cache-Control', 'no-store');
+    if (apiOrAuth) reply.header('Cache-Control', 'no-store');
     if (request.headers.host !== owned) throw new Failure('Open the app using its loopback address.', 403);
     if (!['GET', 'HEAD'].includes(request.method) && request.headers.origin !== origin) {
       throw new Failure('The request must come from the local app.', 403);
@@ -136,12 +138,13 @@ export function createApp({ store, clientId, origin, service, assets, settleDela
     likedRead = randomUUID();
     return { tracks: likedCache, read: likedRead };
   });
+  // History lists only Spotify operations, newest first.
   app.get('/api/history', () => ({
-    reviews: store.list<Review>('review').filter(review => review.source.playlist.access === 'owned').map(({ id, source, decisions, closed }) =>
-      ({ id, playlist: source.playlist, total: source.tracks.length, reviewed: Object.keys(decisions).length, closed })),
-    imports: store.list<ImportDraft>('import').map(({ id, rows }) => ({ id, count: rows.length })),
-    operations: store.list<Job>('operation').filter(job => job.status !== 'preview').map(job => operations.public(operations.get(job.id))),
+    operations: store.list<Job>('operation').filter(job => job.status !== 'preview')
+      .map(job => operations.public(operations.get(job.id)))
+      .sort((a, b) => (b.created ?? '').localeCompare(a.created ?? '')),
   }));
+  app.get('/api/imports', () => store.list<ImportDraft>('import').map(({ id, rows }) => ({ id, count: rows.length })));
 
   const getReview = (key: string) => {
     const draft = store.get<Review>('review:' + key);
@@ -152,6 +155,8 @@ export function createApp({ store, clientId, origin, service, assets, settleDela
     const body = z.object({ playlist: id, fresh: z.boolean().optional() }).parse(request.body);
     const existing = store.list<Review>('review').find(review => review.source.playlist.id === body.playlist && review.source.playlist.access === 'owned' && !review.closed);
     if (existing && !body.fresh) return existing;
+    // Reopening an unchanged playlist reuses the saved copy, which skips reading every page again.
+    if (existing && (await music.metadata(body.playlist)).snapshot === existing.source.snapshot) return existing;
     const source = await music.state(body.playlist);
     if (source.playlist.access !== 'owned') throw new Failure('Choose a playlist you own to review.', 403);
     const draft: Review = { id: randomUUID(), version: 0, source, decisions: {}, undo: [], cursor: 0, closed: false };

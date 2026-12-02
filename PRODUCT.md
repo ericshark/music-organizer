@@ -14,7 +14,7 @@ One person cleaning up their own Spotify library on their own computer.
 
 ## Product Purpose
 
-Review and prune owned Spotify playlists, copy Liked Songs into playlists, and transfer YouTube Music track lists to Spotify, with backups and verification before anything is removed.
+Review and prune owned Spotify playlists, copy Liked Songs into playlists, and transfer YouTube Music track lists to Spotify, with clear confirmation and verification before anything is removed.
 
 ## Positioning
 

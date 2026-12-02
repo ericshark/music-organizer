@@ -23,7 +23,6 @@ export class FakeSpotify implements MusicService {
   readonly events: string[] = [];
   private readonly catalog = new Map(Array.from({ length: 510 }, (_, index) => [fakeTrack(index + 1).uri!, fakeTrack(index + 1)]));
   readonly records = new Map<string, { playlist: Playlist; revision: number; tracks: Track[] }>();
-  failBackup = false;
   loseAddResponse = false;
   loseAddResponseFor?: string;
   lostCreateResponse = false;
@@ -95,7 +94,6 @@ export class FakeSpotify implements MusicService {
 
   async add(id: string, uris: string[]) {
     this.events.push('add:' + id);
-    if (this.failBackup && id.startsWith('playlist')) throw new Failure('Backup is temporarily unavailable.', 503);
     const record = this.record(id);
     this.lag(id);
     record.tracks.push(...uris.map(uri => this.catalog.get(uri)!));

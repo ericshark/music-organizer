@@ -10,7 +10,7 @@ export class Failure extends Error {
 class MissingPlaybackDevice extends Error {}
 
 async function waitForPlaybackDevice(request: () => Promise<unknown>) {
-  for (const delay of [0, 250, 600]) {
+  for (const delay of [0, 300, 700, 1200]) {
     if (delay) await new Promise(resolve => setTimeout(resolve, delay));
     try {
       await request();
@@ -165,7 +165,17 @@ export class Spotify implements MusicService {
         if (missingDevice) throw new MissingPlaybackDevice();
         throw new Failure('Spotify could not find this track for browser playback. Try opening it in Spotify.', 404);
       }
-      if (response.status === 403) throw new Failure('Spotify denied access. Check playlist access, app permissions, or the Developer Dashboard allowlist.', 403);
+      if (response.status === 403) {
+        const data = await response.json().catch(() => null);
+        const reason = data?.error?.reason;
+        if (url.pathname.startsWith('/v1/me/player') && reason === 'PREMIUM_REQUIRED') {
+          throw new Failure('Browser playback requires a Spotify Premium account.', 403);
+        }
+        if (url.pathname.startsWith('/v1/me/player') && typeof data?.error?.message === 'string') {
+          throw new Failure(`Spotify blocked playback (${data.error.message}). Try again or open the track in Spotify.`, 403);
+        }
+        throw new Failure('Spotify denied access. Check playlist access, app permissions, or the Developer Dashboard allowlist.', 403);
+      }
       if (!response.ok) throw new Failure(`Spotify returned HTTP ${response.status}.`, response.status, write && response.status >= 500);
       try {
         const body = await response.text();
@@ -182,10 +192,30 @@ export class Spotify implements MusicService {
     return { account_id, id, display_name };
   }
 
+  /** Reads every page. When Spotify reports a total, the remaining pages load in parallel by offset. */
   private async pages<T>(path: string) {
-    const all: T[] = [];
-    const seen = new Set<string>();
-    let next: string | null = path;
+    const first: Page<T> = await this.request<Page<T>>(path);
+    const all: T[] = [...first.items];
+    const limit = Number(new URL(path, 'https://api.spotify.com/v1/').searchParams.get('limit')) || first.items.length;
+    if (first.next && typeof first.total === 'number' && limit > 0) {
+      const offsets: number[] = [];
+      for (let offset = first.items.length; offset < first.total; offset += limit) offsets.push(offset);
+      const results: T[][] = new Array(offsets.length);
+      let cursor = 0;
+      const worker = async () => {
+        while (cursor < offsets.length) {
+          const index = cursor++;
+          const url = new URL(path, 'https://api.spotify.com/v1/');
+          url.searchParams.set('offset', String(offsets[index]));
+          results[index] = (await this.request<Page<T>>(url.href)).items;
+        }
+      };
+      await Promise.all(Array.from({ length: Math.min(6, offsets.length) }, worker));
+      for (const items of results) all.push(...items);
+      return all;
+    }
+    const seen = new Set<string>([path]);
+    let next = first.next;
     while (next) {
       if (seen.has(next)) throw new Failure('Spotify returned a repeated page.', 502);
       seen.add(next);
@@ -216,11 +246,15 @@ export class Spotify implements MusicService {
   }
 
   async state(id: string): Promise<PlaylistState> {
-    const before = await this.metadata(id);
+    // The playlist details and the first pages load together; the second details read catches edits made meanwhile.
+    const [before, items] = await Promise.all([
+      this.metadata(id),
+      this.pages<{ item?: RawTrack; track?: RawTrack; is_local?: boolean; added_at?: string | null } | null>(
+        `playlists/${encodeURIComponent(id)}/items?limit=50&additional_types=track,episode`,
+      ).catch((error: unknown) => error instanceof Error ? error : new Error(String(error))),
+    ]);
     if (before.playlist.access === 'followed') throw new Failure('Spotify limits playlist contents to owners and collaborators.', 403);
-    const items = await this.pages<{ item?: RawTrack; track?: RawTrack; is_local?: boolean; added_at?: string | null } | null>(
-      `playlists/${encodeURIComponent(id)}/items?limit=50&additional_types=track,episode`,
-    );
+    if (items instanceof Error) throw items;
     const after = await this.metadata(id);
     if (before.snapshot !== after.snapshot) throw new Failure('The playlist changed while loading. Try again.', 409);
     return { ...after, tracks: items.map(item => track(item?.item ?? item?.track, item?.is_local, item?.added_at)) };

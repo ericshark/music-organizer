@@ -30,7 +30,8 @@ Hanken Grotesk Variable, self-hosted via `@fontsource-variable/hanken-grotesk`. 
 
 - **Top bar:** white bar, accent logo tile, underlined tabs (Library, Transfer, History), account pill.
 - **Library:** title with counts, a toolbar card (search, sort field, direction), and white cover cards; Liked Songs always first.
-- **Workspace:** left panel with cover, name, and a facts table (songs, length, last added); center panel with a sticky search/sort bar and sortable column headers (#, Title, Album, Date added, Length); right panel with the selection count, the selected songs, and Move and Remove or Unlike. Under 980px it stacks, and the selection becomes a sticky action bar above the player.
-- **Song row:** checkbox, position, artwork that turns into a play button, title and artist, album, date added, length. Clicking the row selects it; selected rows get an accent tint and a left bar.
+- **Workspace:** left panel with cover, name, a facts table (songs, length, last added), and a live progress card below while a Spotify change runs; center panel with a sticky search/sort bar, a **List / One song** view switch, and sortable column headers (#, Title, Album, Date added, Length); right panel with the selection count, the selected songs, and Move and Remove or Unlike. Under 980px it stacks, and the selection becomes a sticky action bar above the player.
+- **Song row:** checkbox, position, separate round play button, artwork, title and artist, album, date added, length. Clicking the row selects it; selected rows get an accent tint and a left bar.
+- **One song view:** focused card with large artwork, facts, play button, Select, Select and next, Skip, Move this song, and Remove or Unlike this song, while the Selected panel remains on the right.
 - **Player:** floating bottom bar with the song and a select toggle, previous / play / next / replay, a seek bar with times, and volume.
-- **Dialog:** header strip, preview list, and confirm button for every Spotify change.
+- **Dialog & History:** header strip, confirmation count with an expandable song list, and confirm button for every Spotify change. Confirming closes the dialog immediately and tracks progress in the progress card. History lists only Spotify operations with green/red status dots and a **View results** dialog.

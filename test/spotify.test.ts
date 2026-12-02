@@ -19,9 +19,12 @@ test('Spotify adapter reads Development Mode playlist pages and writes URI batch
       assert.deepEqual(JSON.parse(String(init.body)), { items: [{ uri: 'spotify:track:ORIGINAL' }], snapshot_id: 'snapshot1' });
       return Response.json({ snapshot_id: 'snapshot2' });
     }
-    const next = 'https://api.spotify.com/v1/playlists/id/items?offset=50';
-    return url.searchParams.has('offset') ? Response.json({ items: [{ item: null }], next: null }) :
-      Response.json({ items: [{ item: track, added_at: '2024-05-01T10:00:00Z' }], next });
+    const next = 'https://api.spotify.com/v1/playlists/id/items?offset=1';
+    if (url.searchParams.has('offset')) {
+      assert.equal(url.searchParams.get('offset'), '1');
+      return Response.json({ items: [{ item: null }], next: null, total: 2 });
+    }
+    return Response.json({ items: [{ item: track, added_at: '2024-05-01T10:00:00Z' }], next, total: 2 });
   });
 
   const state = await spotify.state('id');

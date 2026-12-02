@@ -150,40 +150,67 @@ try {
     await page.getByRole('button', { name: 'Close player' }).click();
     await page.getByRole('checkbox', { name: 'Select Track 2 at 2', exact: true }).check();
     await page.getByRole('button', { name: 'Remove selected' }).click();
-    await expect(page.getByRole('dialog').getByText('1 track to remove')).toBeVisible();
+    const dialog = page.getByRole('dialog');
+    await expect(dialog.getByText('Remove 1 song from Listening queue?')).toBeVisible();
+    await dialog.getByText('Show the song').click();
+    await expect(dialog.getByText('Track 2 — Test Artist')).toBeVisible();
     assert.equal(service.record('source').tracks.length, 405);
-    await page.getByRole('button', { name: 'Confirm removals' }).click();
-    await expect(page.getByRole('link', { name: 'Open backup' })).toBeVisible();
-    await expect(page.getByRole('dialog').getByText('Listening queue · Complete')).toBeVisible();
-    await page.getByRole('button', { name: 'Close dialog' }).click();
-    await expect(page.getByRole('heading', { name: 'Listening queue', exact: true })).toBeVisible();
-    await page.getByRole('checkbox', { name: 'Select Track 4 at 3', exact: true }).check();
+    await dialog.getByRole('button', { name: 'Confirm' }).click();
+    await expect(dialog).toHaveCount(0);
+    const progress = page.getByRole('region', { name: 'Spotify operation progress' });
+    await expect(progress.getByText('1 song removed')).toBeVisible();
+    await expect(page.getByRole('checkbox', { name: /^Select Track 2 at / })).toHaveCount(0);
+    assert.equal(service.record('source').tracks.length, 404);
+    assert.equal(service.records.size, 4);
+
+    // One-song view: play/select/select-and-next/skip/remove while Selected stays on the right.
+    await page.getByRole('button', { name: 'One song' }).click();
+    await expect(page.getByRole('heading', { name: 'Track 1', exact: true })).toBeVisible();
+    await page.getByRole('button', { name: 'Select and next' }).click();
+    await expect(page.getByRole('complementary', { name: 'Selected songs' }).getByText('Track 1')).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Track 3', exact: true })).toBeVisible();
+    await page.getByRole('button', { name: 'Skip' }).click();
+    await expect(page.getByRole('heading', { name: 'Track 4', exact: true })).toBeVisible();
+    await page.getByRole('button', { name: 'Remove this song' }).click();
+    await expect(dialog.getByText('Remove 1 song from Listening queue?')).toBeVisible();
+    await dialog.getByRole('button', { name: 'Confirm' }).click();
+    await expect(progress.getByText('1 song removed')).toBeVisible();
+    assert.equal(service.record('source').tracks.length, 403);
+    await page.getByRole('button', { name: 'List', exact: true }).click();
+    await expect(songs).toBeVisible();
+
+    await page.getByRole('checkbox', { name: 'Select Track 5 at 3', exact: true }).check();
     await page.getByRole('button', { name: 'Move to playlist' }).click();
     await page.getByLabel('Destination playlist').selectOption('dest');
-    await page.getByRole('button', { name: 'Preview move' }).click();
-    await page.getByRole('button', { name: 'Confirm move' }).click();
-    await expect(page.getByRole('dialog').getByText('Listening queue → Weekend mix · Complete')).toBeVisible();
-    await page.getByRole('button', { name: 'Close dialog' }).click();
+    await page.getByRole('button', { name: 'Continue' }).click();
+    await expect(dialog.getByText('Move 1 song from Listening queue to Weekend mix?')).toBeVisible();
+    await dialog.getByRole('button', { name: 'Confirm' }).click();
+    await expect(dialog).toHaveCount(0);
+    await expect(progress.getByText('1 song moved')).toBeVisible();
+    assert.equal(service.record('source').tracks.length, 402);
+
     await page.getByRole('link', { name: 'Library', exact: true }).first().click();
     await page.getByRole('button', { name: /^Liked Songs 50 songs$/ }).click();
     await expect(page.getByRole('heading', { name: 'Liked Songs', exact: true })).toBeVisible();
     await page.getByRole('checkbox', { name: 'Select Track 1 at 1', exact: true }).check();
     await page.getByRole('button', { name: 'Move to playlist' }).click();
     await page.getByLabel('Destination playlist').selectOption('dest');
-    await page.getByRole('button', { name: 'Preview copy' }).click();
-    await page.getByRole('button', { name: 'Confirm copy' }).click();
-    await page.getByRole('button', { name: 'Unlike these songs' }).click();
-    assert.equal(service.saved.size, 50);
-    await page.getByRole('button', { name: 'Confirm unlike' }).click();
-    await expect(page.getByRole('dialog').getByText('Liked Songs · Complete')).toBeVisible();
-    await page.getByRole('button', { name: 'Close dialog' }).click();
+    await page.getByRole('button', { name: 'Continue' }).click();
+    await expect(dialog.getByText('Move 1 song from Liked Songs to Weekend mix?')).toBeVisible();
+    await dialog.getByRole('button', { name: 'Confirm' }).click();
+    await expect(progress.getByText('1 song unliked')).toBeVisible();
     await expect(page.getByRole('checkbox', { name: /^Select Track 1 at / })).toHaveCount(0);
+    assert.equal(service.saved.size, 49);
+
     await page.getByRole('checkbox', { name: 'Select Track 3 at 2', exact: true }).check();
     await page.getByRole('button', { name: 'Unlike selected' }).click();
-    await page.getByRole('button', { name: 'Confirm unlike' }).click();
-    await expect(page.getByRole('link', { name: 'Open backup' })).toBeVisible();
+    await expect(dialog.getByText('Unlike 1 song from Liked Songs?')).toBeVisible();
+    await dialog.getByRole('button', { name: 'Confirm' }).click();
+    await expect(progress.getByText('1 song unliked')).toBeVisible();
+    await expect(page.getByRole('checkbox', { name: /^Select Track 3 at / })).toHaveCount(0);
     assert.equal(service.saved.size, 48);
-    await page.getByRole('button', { name: 'Close dialog' }).click();
+    assert.equal(service.records.size, 4);
+
     await page.getByRole('link', { name: 'Transfer', exact: true }).click();
     await page.getByLabel('Track list CSV').setInputFiles({
       name: 'source.csv', mimeType: 'text/csv', buffer: Buffer.from('title,artist\nTrack 3,Test Artist\nMystery,Unknown\n'),
@@ -193,16 +220,24 @@ try {
     await expect(page.getByText('2 selected · 1 matched · 0 pending')).toBeVisible();
     await page.getByLabel('Destination playlist').selectOption('dest');
     await page.getByRole('button', { name: 'Preview transfer' }).click();
-    await page.getByRole('button', { name: 'Confirm transfer' }).click();
-    await expect(page.getByRole('dialog').getByText('Weekend mix · Complete')).toBeVisible();
-    await page.getByRole('button', { name: 'Close dialog' }).click();
+    await dialog.getByRole('button', { name: 'Confirm' }).click();
+    await expect(dialog).toHaveCount(0);
+    await expect(progress.getByText('1 song added')).toBeVisible();
 
     await page.setViewportSize({ width: 390, height: 844 });
     await page.getByRole('link', { name: 'History', exact: true }).click();
     await expect(page.getByRole('heading', { name: 'History', exact: true })).toBeVisible();
-    await expect(page.getByRole('link', { name: 'Backup playlist' }).first()).toBeVisible();
-    await expect(page.getByRole('link', { name: 'Open import' })).toBeVisible();
+    await expect(page.getByRole('region', { name: 'Spotify operations' })).toBeVisible();
+    await expect(page.getByRole('link', { name: /Backup/i })).toHaveCount(0);
+    await expect(page.getByRole('link', { name: 'Open import' })).toHaveCount(0);
+    await page.getByRole('button', { name: 'View results' }).first().click();
+    await expect(dialog.getByText(/Complete/)).toBeVisible();
+    await expect(dialog.getByRole('link', { name: /Backup/i })).toHaveCount(0);
+    await dialog.getByRole('button', { name: 'Close dialog' }).click();
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 390);
+
+    await page.getByRole('link', { name: 'Transfer', exact: true }).click();
+    await expect(page.getByRole('link', { name: 'Open import' })).toBeVisible();
     await page.getByRole('link', { name: 'Open import' }).click();
     await expect(page.getByText('2 selected · 1 matched · 0 pending')).toBeVisible();
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 390);
@@ -210,8 +245,11 @@ try {
     await page.getByRole('button', { name: /^Listening queue \d+ songs$/ }).click();
     await expect(songs).toBeVisible();
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 390);
+    await page.getByRole('button', { name: 'One song' }).click();
+    await expect(page.locator('.single')).toBeVisible();
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 390);
     assert.deepEqual(errors, []);
-    console.log('Verified playlist playback controls, bulk remove and move, copy, unlike, transfer, and mobile layout.');
+    console.log('Verified playlist playback controls, one-song view, bulk remove and move, live progress, history, transfer, and mobile layout.');
   } finally {
     await browser.close();
   }

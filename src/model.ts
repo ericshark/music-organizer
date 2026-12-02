@@ -56,10 +56,12 @@ export type Operation = {
   targetUrl?: string;
   sourceName?: string;
   reviewId?: string;
-  backupUrl?: string;
   requested: string[];
-  reviewCounts?: { keep: number; remove: number; skip: number; unreviewed: number };
   outcomes: Outcome[];
   error?: string;
   done: number;
+  /** Songs the operation will change, for progress. */
+  total?: number;
+  /** When the operation was previewed, as an ISO timestamp. */
+  created?: string;
 };

@@ -1,21 +1,29 @@
-import { useEffect, useEffectEvent, useMemo, useRef, useState } from 'react';
+import { useEffect, useEffectEvent, useMemo, useState, type RefObject } from 'react';
 import {
-  ArrowDown, ArrowLeft, ArrowRightLeft, ArrowUp, ArrowUpRight, Clock3, Headphones, Heart, HeartOff, ListMusic, Pause, Play, Search, Trash2, X,
+  ArrowDown, ArrowLeft, ArrowRightLeft, ArrowUp, ArrowUpRight, Check, ChevronLeft, ChevronRight, Clock3, Headphones, Heart, HeartOff,
+  List, ListMusic, Pause, Play, Search, Square, Trash2, X,
 } from 'lucide-react';
 import type { Operation, Playlist, Review, Track } from '../model.ts';
 import { api, Artwork, DestinationPicker, duration, ErrorNote, useAction, type Destination } from './ui.tsx';
-import { PlaylistPlayer, spotifyTrack, usePlaylistPlayback } from './playback.tsx';
+import { PlaylistPlayer, spotifyTrack, type Playback } from './playback.tsx';
+import { ProgressCard } from './operations.tsx';
 
 type Liked = { read: string; tracks: Track[] };
 type Source =
   | { kind: 'playlist'; review: Review }
   | { kind: 'liked'; liked: Liked };
+type Opening = { liked: boolean; playlist?: Playlist; key: string };
 type Props = {
   playlists: Playlist[]; initial: URLSearchParams; canPlay: boolean; canUnlike: boolean;
   onPreview: (operation: Operation) => void; go: (path: string) => void;
+  playback: Playback; advance: RefObject<() => boolean>;
+  active?: Operation; onViewActive: () => void; onDismissActive: () => void;
 };
 type Direction = 'asc' | 'desc';
 type TrackSort = 'added' | 'order' | 'title' | 'artist' | 'album' | 'duration';
+type View = 'list' | 'single';
+/** A song in the open list. The URI finds it again after the list reloads and positions shift. */
+type Pointer = { index: number; uri: string };
 
 const librarySorts = { name: 'Name', tracks: 'Number of songs', spotify: 'Spotify order' } as const;
 const trackSorts: Record<TrackSort, string> = {
@@ -24,6 +32,7 @@ const trackSorts: Record<TrackSort, string> = {
 const plural = (count: number, word: string) => `${count.toLocaleString()} ${word}${count === 1 ? '' : 's'}`;
 const dateFormat = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
 const shortDate = (iso?: string) => iso ? dateFormat.format(new Date(iso)) : '—';
+const keyOf = (track?: Track) => track ? track.original ?? track.uri ?? `${track.title}|${track.artist}` : '';
 function totalLength(tracks: Track[]) {
   const minutes = Math.round(tracks.reduce((sum, track) => sum + track.duration, 0) / 60_000);
   return minutes >= 60 ? `${Math.floor(minutes / 60)} hr ${minutes % 60} min` : `${minutes} min`;
@@ -32,23 +41,36 @@ function stored<T extends string>(key: string, fallback: T, allowed: readonly st
   const value = localStorage.getItem(key);
   return value && allowed.includes(value) ? value as T : fallback;
 }
+function locate(tracks: Track[], pointer?: Pointer) {
+  if (!pointer) return undefined;
+  if (keyOf(tracks[pointer.index]) === pointer.uri) return pointer.index;
+  const index = tracks.findIndex(track => keyOf(track) === pointer.uri);
+  return index < 0 ? undefined : index;
+}
 
 export function LibraryPage(props: Props) {
-  const { initial } = props;
+  const { initial, playlists } = props;
   const [source, setSource] = useState<Source>();
+  const [opening, setOpening] = useState<Opening>();
   const action = useAction();
 
   function openPlaylist(key: string, resume = false) {
+    // The view opens at once with what the library already knows; songs fill in when Spotify answers.
+    setOpening({ liked: false, key, playlist: playlists.find(playlist => playlist.id === key) });
+    setSource(undefined);
     void action.run(async () => {
-      // Opening from the library always reads Spotify again so dates and order are current.
       const review = resume ? await api<Review>('/reviews/' + key) : await api<Review>('/reviews', 'POST', { playlist: key, fresh: true });
       setSource({ kind: 'playlist', review });
+      setOpening(undefined);
       window.history.replaceState(null, '', '/review?draft=' + review.id);
     });
   }
   function openLiked() {
+    setOpening({ liked: true, key: 'liked' });
+    setSource(undefined);
     void action.run(async () => {
       setSource({ kind: 'liked', liked: await api<Liked>('/liked') });
+      setOpening(undefined);
       window.history.replaceState(null, '', '/review?liked=1');
     });
   }
@@ -61,11 +83,15 @@ export function LibraryPage(props: Props) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Reload the open list after an operation changes it in Spotify.
+  // After a change in Spotify, the open list updates in place. The server already holds the new playlist contents.
   const reload = useEffectEvent((event: Event) => {
     const detail = (event as CustomEvent<{ reviewId?: string; kind: Operation['kind'] }>).detail;
-    if (source?.kind === 'playlist' && detail.reviewId === source.review.id) openPlaylist(source.review.source.playlist.id);
-    if (source?.kind === 'liked' && detail.kind === 'unlike') openLiked();
+    if (source?.kind === 'playlist' && detail.reviewId === source.review.id) {
+      void api<Review>('/reviews/' + source.review.id).then(review => setSource({ kind: 'playlist', review })).catch(() => {});
+    }
+    if (source?.kind === 'liked' && detail.kind === 'unlike') {
+      void api<Liked>('/liked').then(liked => setSource({ kind: 'liked', liked })).catch(() => {});
+    }
   });
   useEffect(() => {
     const handler = (event: Event) => reload(event);
@@ -73,10 +99,13 @@ export function LibraryPage(props: Props) {
     return () => window.removeEventListener('spotify-operation-complete', handler);
   }, []);
 
-  if (source) return <TrackView {...props} key={source.kind === 'liked' ? 'liked:' + source.liked.read : source.review.id + source.review.version}
-    source={source} error={action.error} busy={action.busy}
-    refresh={() => source.kind === 'liked' ? openLiked() : openPlaylist(source.review.source.playlist.id)} />;
-  return <Shelf playlists={props.playlists} error={action.error} busy={action.busy} openLiked={openLiked} openPlaylist={id => openPlaylist(id)} />;
+  const progress = props.active && <ProgressCard operation={props.active} onView={props.onViewActive} onDismiss={props.onDismissActive} />;
+  const back = () => { setOpening(undefined); setSource(undefined); props.go('/review'); };
+  if (opening) return <Loading opening={opening} error={action.error} progress={progress} back={back}
+    retry={() => opening.liked ? openLiked() : openPlaylist(opening.key)} />;
+  if (source) return <TrackView {...props} key={source.kind === 'liked' ? 'liked' : source.review.source.playlist.id}
+    source={source} progress={progress} back={back} />;
+  return <Shelf playlists={playlists} error={action.error} openLiked={openLiked} openPlaylist={id => openPlaylist(id)} progress={progress} />;
 }
 
 function DirectionButton({ value, onChange, label }: { value: Direction; onChange: (value: Direction) => void; label: string }) {
@@ -86,8 +115,8 @@ function DirectionButton({ value, onChange, label }: { value: Direction; onChang
   </button>;
 }
 
-function Shelf({ playlists, error, busy, openLiked, openPlaylist }: {
-  playlists: Playlist[]; error: string; busy: boolean; openLiked: () => void; openPlaylist: (id: string) => void;
+function Shelf({ playlists, error, openLiked, openPlaylist, progress }: {
+  playlists: Playlist[]; error: string; openLiked: () => void; openPlaylist: (id: string) => void; progress: React.ReactNode;
 }) {
   const [sort, setSort] = useState(() => stored<keyof typeof librarySorts>('library-sort', 'name', Object.keys(librarySorts)));
   const [direction, setDirection] = useState(() => stored<Direction>('library-direction', 'asc', ['asc', 'desc']));
@@ -109,6 +138,7 @@ function Shelf({ playlists, error, busy, openLiked, openPlaylist }: {
         <h1>Library</h1>
         <p>{plural(all.length + 1, 'playlist')}{likedCount === undefined ? '' : ` · ${plural(likedCount, 'liked song')}`}</p>
       </div>
+      {progress && <div className="shelf-progress">{progress}</div>}
     </header>
     <div className="toolbar-card">
       <label className="search"><span className="sr-only">Search playlists</span><Search size={16} aria-hidden="true" />
@@ -122,13 +152,12 @@ function Shelf({ playlists, error, busy, openLiked, openPlaylist }: {
       </div>
     </div>
     <ErrorNote error={error} />
-    {busy && <p className="status" role="status">Opening…</p>}
     <div className="shelf" aria-label="Your playlists">
-      {showLiked && <button className="cover-card" disabled={busy} onClick={openLiked}>
+      {showLiked && <button className="cover-card" onClick={openLiked}>
         <span className="art large liked-art"><Heart aria-hidden="true" /></span>
         <span className="cover-label"><strong>Liked Songs</strong><small>{likedCount === undefined ? 'Your saved songs' : plural(likedCount, 'song')}</small></span>
       </button>}
-      {owned.map(({ playlist }) => <button className="cover-card" key={playlist.id} disabled={busy} onClick={() => openPlaylist(playlist.id)}>
+      {owned.map(({ playlist }) => <button className="cover-card" key={playlist.id} onClick={() => openPlaylist(playlist.id)}>
         <Artwork src={playlist.artwork} size="large" />
         <span className="cover-label"><strong>{playlist.name}</strong>
           <small>{playlist.total === undefined ? 'Playlist' : plural(playlist.total, 'song')}</small></span>
@@ -138,27 +167,65 @@ function Shelf({ playlists, error, busy, openLiked, openPlaylist }: {
   </div>;
 }
 
-function TrackView({ source, playlists, canPlay, canUnlike, onPreview, go, error, busy, refresh }: Props & {
-  source: Source; error: string; busy: boolean; refresh: () => void;
+function BackLink({ back }: { back: () => void }) {
+  return <div className="pane-head">
+    <a className="back" href="/review" onClick={event => { event.preventDefault(); back(); }}><ArrowLeft size={16} /> Library</a>
+  </div>;
+}
+
+/** The playlist layout while its songs load, so opening feels immediate. */
+function Loading({ opening, error, progress, back, retry }: {
+  opening: Opening; error: string; progress: React.ReactNode; back: () => void; retry: () => void;
+}) {
+  const title = opening.liked ? 'Liked Songs' : opening.playlist?.name ?? 'Playlist';
+  return <div className="workspace" aria-busy={!error}>
+    <aside className="pane source-pane" aria-label="Playlist">
+      <BackLink back={back} />
+      <div className="source-body">
+        {opening.liked ? <span className="art large liked-art"><Heart aria-hidden="true" /></span> : <Artwork src={opening.playlist?.artwork} size="large" />}
+        <h1>{title}</h1>
+        {opening.playlist?.total !== undefined && <dl className="facts"><div><dt>Songs</dt><dd>{opening.playlist.total.toLocaleString()}</dd></div></dl>}
+      </div>
+      {progress}
+    </aside>
+    <section className="pane tracks-pane" aria-label={title + ' songs'}>
+      {error ? <div className="load-error"><ErrorNote error={error} /><button className="secondary" onClick={retry}>Try again</button></div>
+        : <><p className="status" role="status">Loading songs…</p>
+          <ol className="track-list skeleton" aria-hidden="true">{Array.from({ length: 12 }, (_, index) => <li key={index} className="track-row">
+            <span /><span className="bar short" /><span className="bar dot" /><span className="art small" /><span className="bar" /><span className="bar" /><span className="bar short" /><span className="bar short" />
+          </li>)}</ol></>}
+    </section>
+    <aside className="pane selection-pane" aria-label="Selected songs">
+      <header className="pane-head selection-head"><h2>Selected <span className="count">0</span></h2></header>
+      <div className="selection-empty"><ListMusic size={28} aria-hidden="true" /><p>Check songs in the list to collect them here.</p></div>
+    </aside>
+  </div>;
+}
+
+function TrackView({ source, playlists, canPlay, canUnlike, onPreview, playback, advance, active, progress, back }: Props & {
+  source: Source; progress: React.ReactNode; back: () => void;
 }) {
   const liked = source.kind === 'liked';
   const tracks = liked ? source.liked.tracks : source.review.source.tracks;
   const playlist = liked ? undefined : source.review.source.playlist;
-  const closed = !liked && source.review.closed;
   const sortKey = liked ? 'liked' : 'playlist';
-  const [selected, setSelected] = useState<Set<number>>(new Set());
+  // Selection belongs to one copy of the list; a reloaded list starts with nothing selected.
+  const [selection, setSelection] = useState({ tracks, set: new Set<number>() });
+  const selected = selection.tracks === tracks ? selection.set : new Set<number>();
   const [query, setQuery] = useState('');
   const [sort, setSort] = useState(() => stored<TrackSort>(`${sortKey}-sort`, liked ? 'added' : 'order', Object.keys(trackSorts)));
   const [direction, setDirection] = useState(() => stored<Direction>(`${sortKey}-direction`, liked ? 'desc' : 'asc', ['asc', 'desc']));
-  const [playing, setPlaying] = useState<number>();
-  const [moving, setMoving] = useState(false);
+  const [view, setView] = useState(() => stored<View>('song-view', 'list', ['list', 'single']));
+  const [playingAt, setPlayingAt] = useState<Pointer>();
+  const [focusAt, setFocusAt] = useState<Pointer>();
+  // What the Move form applies to: the selection, or the one song in single view.
+  const [moving, setMoving] = useState<'selection' | 'focus'>();
   const [destination, setDestination] = useState<Destination>({ name: '' });
   const action = useAction();
-  // When a song ends, the player continues with the next song in the list as shown.
-  const advance = useRef<() => boolean>(() => false);
-  const playback = usePlaylistPlayback(canPlay, () => advance.current());
   const enableUrl = '/auth/spotify?playback=1' + (liked ? '&liked=1' : '&review=' + source.review.id);
+  const working = active?.status === 'running';
   useEffect(() => { localStorage.setItem(`${sortKey}-sort`, sort); localStorage.setItem(`${sortKey}-direction`, direction); }, [sortKey, sort, direction]);
+  useEffect(() => { localStorage.setItem('song-view', view); }, [view]);
 
   const repeated = useMemo(() => {
     const counts = new Map<string, number>();
@@ -191,19 +258,43 @@ function TrackView({ source, playlists, canPlay, canUnlike, onPreview, go, error
   </span>;
 
   function select(indices: number[], checked: boolean) {
-    setSelected(previous => {
-      const next = new Set(previous);
-      for (const index of indices) checked ? next.add(index) : next.delete(index);
-      return next;
-    });
+    const next = new Set(selected);
+    for (const index of indices) checked ? next.add(index) : next.delete(index);
+    setSelection({ tracks, set: next });
   }
   const playable = (track: Track) => track.available && Boolean(spotifyTrack(track));
+  const playing = locate(tracks, playingAt);
+  const pointer = (index: number): Pointer => ({ index, uri: keyOf(tracks[index]) });
+
+  // Single view shows one song at a time, in the order of the list.
+  const order = rows.map(row => row.index);
+  const focusIndex = locate(tracks, focusAt);
+  const focus = focusIndex !== undefined && order.includes(focusIndex) ? focusIndex : order[0];
+  const focusAtRow = focus === undefined ? -1 : order.indexOf(focus);
+
   function play(index: number) {
     const uri = spotifyTrack(tracks[index])?.[0];
     if (!uri) return;
-    setPlaying(index);
+    setPlayingAt(pointer(index));
+    if (view === 'single') setFocusAt(pointer(index));
     if (canPlay) playback.play(uri);
   }
+  function togglePlay(index: number) {
+    const track = tracks[index];
+    if (playing === index && canPlay && playback.loaded === spotifyTrack(track)?.[0]) playback.toggle();
+    else play(index);
+  }
+  function closePlayer() {
+    playback.close();
+    setPlayingAt(undefined);
+  }
+  // Leaving the playlist stops the song.
+  useEffect(() => () => playback.close(), []); // eslint-disable-line react-hooks/exhaustive-deps
+  // A song removed from the list closes the player.
+  useEffect(() => {
+    if (playingAt && playing === undefined) closePlayer();
+  }); // eslint-disable-line react-hooks/exhaustive-deps
+
   // Previous and next follow the list as it is currently searched and sorted.
   const visible = rows.filter(row => playable(row.track)).map(row => row.index);
   const queue = playing !== undefined && visible.includes(playing) ? visible : tracks.flatMap((track, index) => playable(track) ? [index] : []);
@@ -216,33 +307,65 @@ function TrackView({ source, playlists, canPlay, canUnlike, onPreview, go, error
     return true;
   };
   const waiting = canPlay && !playback.ready && !playback.fallback;
+  const sounding = (index: number) => playing === index && canPlay && !playback.paused;
+
+  function step(offset: number) {
+    const next = order[focusAtRow + offset];
+    if (next === undefined) return;
+    setFocusAt(pointer(next));
+    setMoving(current => current === 'focus' ? undefined : current);
+    // Keep listening while stepping through songs.
+    if (playing !== undefined && !playback.paused && playable(tracks[next])) play(next);
+  }
+  const keys = useEffectEvent((event: KeyboardEvent) => {
+    if (view !== 'single' || focus === undefined || (event.target as HTMLElement).closest('input, select, textarea, dialog')) return;
+    if (event.key === 'ArrowRight') step(1);
+    else if (event.key === 'ArrowLeft') step(-1);
+    else if (event.key.toLowerCase() === 's') select([focus], !selected.has(focus));
+    else if (event.key === ' ' && playable(tracks[focus])) togglePlay(focus);
+    else return;
+    event.preventDefault();
+  });
+  useEffect(() => {
+    const handler = (event: KeyboardEvent) => keys(event);
+    window.addEventListener('keydown', handler);
+    return () => window.removeEventListener('keydown', handler);
+  }, []);
 
   const chosen = [...selected].sort((a, b) => a - b);
   const allVisible = rows.length > 0 && rows.every(row => selected.has(row.index));
-  function preview(kind: 'remove' | 'move') {
+  function preview(kind: 'remove' | 'move', indices: number[]) {
     void action.run(async () => {
       const target = kind === 'move' ? destination : undefined;
       const operation = liked
         ? await api<Operation>(kind === 'move' ? '/copy/preview' : '/liked/unlike-preview', 'POST',
-          { read: source.liked.read, indices: chosen, ...(target ? { destination: target } : {}) })
-        : await api<Operation>('/reviews/' + source.review.id + '/preview', 'POST', { indices: chosen, destination: target });
-      setMoving(false);
+          { read: source.liked.read, indices, ...(target ? { destination: target } : {}) })
+        : await api<Operation>('/reviews/' + source.review.id + '/preview', 'POST', { indices, destination: target });
+      setMoving(undefined);
       onPreview(operation);
     });
   }
+  const moveForm = (indices: number[]) => <div className="move-form">
+    <DestinationPicker playlists={playlists.filter(item => item.id !== playlist?.id)} value={destination} onChange={setDestination} />
+    <div className="row">
+      <button className="ghost" onClick={() => setMoving(undefined)}>Cancel</button>
+      <button className="primary" disabled={action.busy || working || !indices.length || ('name' in destination && !destination.name.trim())}
+        onClick={() => preview('move', indices)}>Continue</button>
+    </div>
+  </div>;
+  const startMove = (target: 'selection' | 'focus') => { setDestination({ name: '' }); setMoving(target); };
+  const removeLabel = liked ? 'Unlike' : 'Remove';
 
   const title = liked ? 'Liked Songs' : playlist!.name;
-  const shownError = action.error || error;
+  const focusTrack = focus === undefined ? undefined : tracks[focus];
+  const upNext = order[focusAtRow + 1] === undefined ? undefined : tracks[order[focusAtRow + 1]];
   return <div className={'workspace' + (playing !== undefined ? ' with-player' : '')}>
     <aside className="pane source-pane" aria-label="Playlist">
-      <div className="pane-head">
-        <a className="back" href="/review" onClick={event => { event.preventDefault(); go('/review'); }}><ArrowLeft size={16} /> Library</a>
-      </div>
+      <BackLink back={back} />
       <div className="source-body">
         {liked ? <span className="art large liked-art"><Heart aria-hidden="true" /></span>
           : <Artwork src={playlist!.artwork} href={playlist!.url} size="large" />}
         <h1>{title}</h1>
-        {closed && <p className="badge">Changes applied</p>}
         <dl className="facts">
           <div><dt>Songs</dt><dd>{tracks.length.toLocaleString()}</dd></div>
           <div><dt>Length</dt><dd>{totalLength(tracks)}</dd></div>
@@ -253,6 +376,7 @@ function TrackView({ source, playlists, canPlay, canUnlike, onPreview, go, error
           {!canPlay && <a className="text-link" href={enableUrl}><Headphones size={14} /> Enable browser playback</a>}
         </div>
       </div>
+      {progress}
     </aside>
 
     <section className="pane tracks-pane" aria-label={title + ' songs'}>
@@ -268,11 +392,17 @@ function TrackView({ source, playlists, canPlay, canUnlike, onPreview, go, error
             </select>
             <DirectionButton value={direction} onChange={setDirection} label="Song sort direction" />
           </div>
+          <div className="view-toggle" role="group" aria-label="Song view">
+            <button aria-pressed={view === 'list'} onClick={() => setView('list')}><List size={15} /> List</button>
+            <button aria-pressed={view === 'single'} onClick={() => { setView('single'); if (playing !== undefined) setFocusAt(pointer(playing)); }}>
+              <Square size={14} /> One song</button>
+          </div>
         </div>
-        <div className="track-head">
-          <span><input type="checkbox" aria-label="Select all songs" disabled={!rows.length || closed} checked={allVisible}
+        {view === 'list' && <div className="track-head">
+          <span><input type="checkbox" aria-label="Select all songs" disabled={!rows.length} checked={allVisible}
             onChange={event => select(rows.map(row => row.index), event.target.checked)} /></span>
           {header('order', '#', 'col-index')}
+          <span aria-hidden="true" />
           <span aria-hidden="true" />
           {header('title', 'Title', 'col-title')}
           {header('album', 'Album', 'col-album')}
@@ -281,30 +411,24 @@ function TrackView({ source, playlists, canPlay, canUnlike, onPreview, go, error
             <button onClick={() => sortBy('duration')} data-active={sort === 'duration'} aria-label="Sort by length"><Clock3 size={14} />
               {sort === 'duration' && (direction === 'asc' ? <ArrowUp size={13} aria-hidden="true" /> : <ArrowDown size={13} aria-hidden="true" />)}</button>
           </span>
-        </div>
+        </div>}
       </div>
-      <ErrorNote error={shownError} />
-      {shownError && <button className="ghost" onClick={refresh}>Reload {title}</button>}
       {waiting && <p className="status" role="status">Connecting Spotify player…</p>}
-      <ol className="track-list">
+      {view === 'list' ? <ol className="track-list">
         {rows.map(({ track, index }) => {
-          const isPlaying = playing === index;
           const isSelected = selected.has(index);
-          const sounding = isPlaying && canPlay && !playback.paused;
-          return <li key={index} className="track-row" data-selected={isSelected} data-playing={isPlaying} data-unavailable={!track.available}
+          return <li key={index} className="track-row" data-selected={isSelected} data-playing={playing === index} data-unavailable={!track.available}
             onClick={event => {
-              if (closed || (event.target as HTMLElement).closest('button, a, input, label')) return;
+              if ((event.target as HTMLElement).closest('button, a, input, label')) return;
               select([index], !isSelected);
             }}>
-            <input type="checkbox" aria-label={`Select ${track.title} at ${index + 1}`} disabled={closed} checked={isSelected}
+            <input type="checkbox" aria-label={`Select ${track.title} at ${index + 1}`} checked={isSelected}
               onChange={event => select([index], event.target.checked)} />
             <span className="col-index">{index + 1}</span>
-            <button className="play" disabled={!playable(track) || waiting} aria-pressed={isPlaying}
-              title={playable(track) ? undefined : 'Unavailable for playback'} aria-label={`${sounding ? 'Pause' : 'Play'} ${track.title}`}
-              onClick={() => isPlaying && canPlay && playback.loaded === spotifyTrack(track)?.[0] ? playback.toggle() : play(index)}>
-              <Artwork src={track.artwork} />
-              <span className="play-icon">{sounding ? <Pause size={16} /> : <Play size={16} />}</span>
-            </button>
+            <button className="play" disabled={!playable(track) || waiting} aria-pressed={playing === index}
+              title={playable(track) ? undefined : 'Unavailable for playback'} aria-label={`${sounding(index) ? 'Pause' : 'Play'} ${track.title}`}
+              onClick={() => togglePlay(index)}>{sounding(index) ? <Pause size={15} /> : <Play size={15} />}</button>
+            <Artwork src={track.artwork} />
             <span className="track-text col-title">
               <strong>{track.title}</strong>
               <small>{track.artist || '—'}
@@ -316,14 +440,55 @@ function TrackView({ source, playlists, canPlay, canUnlike, onPreview, go, error
             <span className="col-time">{duration(track.duration)}</span>
           </li>;
         })}
-      </ol>
+      </ol> : focusTrack && focus !== undefined && <div className="single" aria-label="One song">
+        <div className="single-nav">
+          <button className="icon" aria-label="Previous song" disabled={focusAtRow <= 0} onClick={() => step(-1)}><ChevronLeft size={18} /></button>
+          <span>Song <strong>{(focusAtRow + 1).toLocaleString()}</strong> of {order.length.toLocaleString()}</span>
+          <button className="icon" aria-label="Next song" disabled={focusAtRow >= order.length - 1} onClick={() => step(1)}><ChevronRight size={18} /></button>
+        </div>
+        <div className="single-card" data-selected={selected.has(focus)}>
+          <Artwork src={focusTrack.artwork} size="large" />
+          <div className="single-info">
+            <h2>{focusTrack.title}</h2>
+            <p>{focusTrack.artist || '—'}</p>
+            <dl className="facts">
+              <div><dt>Album</dt><dd>{focusTrack.album || '—'}</dd></div>
+              <div><dt>{liked ? 'Liked' : 'Added'}</dt><dd>{shortDate(focusTrack.added)}</dd></div>
+              <div><dt>Length</dt><dd>{duration(focusTrack.duration)}</dd></div>
+              <div><dt>Position</dt><dd>{(focus + 1).toLocaleString()}</dd></div>
+            </dl>
+            {((repeated.get(focusTrack.original ?? focusTrack.uri ?? '') ?? 0) > 1 || !focusTrack.available) && <p>
+              {(repeated.get(focusTrack.original ?? focusTrack.uri ?? '') ?? 0) > 1 && <em className="flag">Repeated</em>}
+              {!focusTrack.available && <em className="flag">Unavailable</em>}</p>}
+          </div>
+        </div>
+        <div className="single-actions">
+          <button className="play-large" disabled={!playable(focusTrack) || waiting} aria-label={`${sounding(focus) ? 'Pause' : 'Play'} ${focusTrack.title}`}
+            onClick={() => togglePlay(focus)}>{sounding(focus) ? <Pause size={22} /> : <Play size={22} />}</button>
+          <button className={selected.has(focus) ? 'secondary is-on' : 'secondary'} aria-pressed={selected.has(focus)}
+            onClick={() => select([focus], !selected.has(focus))}><Check size={16} /> {selected.has(focus) ? 'Selected' : 'Select'}</button>
+          <button className="primary" disabled={focusAtRow >= order.length - 1 && selected.has(focus)} onClick={() => { select([focus], true); step(1); }}>
+            Select and next <ChevronRight size={16} /></button>
+          <button className="secondary" disabled={focusAtRow >= order.length - 1} onClick={() => step(1)}>Skip <ChevronRight size={16} /></button>
+        </div>
+        <div className="single-actions minor">
+          <button className="secondary" disabled={working || action.busy} onClick={() => startMove('focus')}><ArrowRightLeft size={16} /> Move this song</button>
+          {liked && !canUnlike ? <a className="secondary" href="/auth/spotify?unlike=1&liked=1"><HeartOff size={16} /> Allow unliking</a>
+            : <button className="danger-outline" disabled={working || action.busy} onClick={() => preview('remove', [focus])}>
+              {liked ? <HeartOff size={16} /> : <Trash2 size={16} />} {removeLabel} this song</button>}
+        </div>
+        {moving === 'focus' && moveForm([focus])}
+        <ErrorNote error={moving === 'focus' ? action.error : ''} />
+        {upNext && <p className="up-next">Up next: <strong>{upNext.title}</strong> · {upNext.artist}</p>}
+        <p className="fine-print">Keys: ← → to step, S to select, Space to play or pause.</p>
+      </div>}
       {!rows.length && <p className="status">{tracks.length ? 'No songs match your search.' : `${title} is empty.`}</p>}
     </section>
 
     <aside className="pane selection-pane" aria-label="Selected songs">
       <header className="pane-head selection-head">
         <h2>Selected <span className="count">{selected.size}</span></h2>
-        {selected.size > 0 && <button className="ghost small" onClick={() => setSelected(new Set())}>Clear</button>}
+        {selected.size > 0 && <button className="ghost small" onClick={() => setSelection({ tracks, set: new Set() })}>Clear</button>}
       </header>
       {selected.size ? <ul className="selection-list">
         {chosen.map(index => <li key={index}>
@@ -333,35 +498,26 @@ function TrackView({ source, playlists, canPlay, canUnlike, onPreview, go, error
         </li>)}
       </ul> : <div className="selection-empty">
         <ListMusic size={28} aria-hidden="true" />
-        <p>{closed ? 'Changes to this playlist are applied. Reload it to keep editing.' : 'Check songs in the list to collect them here.'}</p>
+        <p>Check songs in the list to collect them here.</p>
       </div>}
       <div className="selection-actions">
-        <ErrorNote error={action.error} />
-        {moving ? <div className="move-form">
-          <DestinationPicker playlists={playlists.filter(item => item.id !== playlist?.id)} value={destination} onChange={setDestination} />
-          <div className="row">
-            <button className="ghost" onClick={() => setMoving(false)}>Cancel</button>
-            <button className="primary" disabled={action.busy || !selected.size || ('name' in destination && !destination.name.trim())}
-              onClick={() => preview('move')}>{liked ? 'Preview copy' : 'Preview move'}</button>
-          </div>
-        </div> : <>
-          <button className="primary" disabled={busy || action.busy || closed || !selected.size}
-            onClick={() => { setDestination({ name: '' }); setMoving(true); }}><ArrowRightLeft size={16} /> Move to playlist</button>
+        <ErrorNote error={moving === 'focus' ? '' : action.error} />
+        {moving === 'selection' ? moveForm(chosen) : <>
+          <button className="primary" disabled={working || action.busy || !selected.size}
+            onClick={() => startMove('selection')}><ArrowRightLeft size={16} /> Move to playlist</button>
           {liked && !canUnlike
             ? <a className="secondary" href="/auth/spotify?unlike=1&liked=1"><HeartOff size={16} /> Allow unliking songs</a>
-            : <button className="danger-outline" disabled={busy || action.busy || closed || !selected.size} onClick={() => preview('remove')}>
+            : <button className="danger-outline" disabled={working || action.busy || !selected.size} onClick={() => preview('remove', chosen)}>
               {liked ? <><HeartOff size={16} /> Unlike selected</> : <><Trash2 size={16} /> Remove selected</>}</button>}
-          <p className="fine-print">{liked
-            ? 'Move copies songs to a playlist, then lets you unlike them. Unlike saves a backup playlist first.'
-            : 'A private backup of this playlist is saved before anything is removed.'}</p>
+          {working && <p className="fine-print">Wait for the current change to finish.</p>}
         </>}
       </div>
     </aside>
 
     {playing !== undefined && tracks[playing] && <PlaylistPlayer track={tracks[playing]} enabled={canPlay} enableUrl={enableUrl}
-      playback={playback} close={() => { playback.close(); setPlaying(undefined); }}
+      playback={playback} close={closePlayer}
       onPrevious={previousTrack === undefined ? undefined : () => play(previousTrack)}
       onNext={nextTrack === undefined ? undefined : () => play(nextTrack)} onRetry={() => play(playing)}
-      selected={selected.has(playing)} onSelect={closed ? undefined : checked => select([playing], checked)} />}
+      selected={selected.has(playing)} onSelect={checked => select([playing], checked)} />}
   </div>;
 }

@@ -48,41 +48,39 @@ test('405-track review resumes after restart, undoes edits, and preserves mixed 
     await fixtureApp.api('/reviews/' + review.id, 'PATCH', { version: 2, decision: 'remove', indices: [0, 1, 402] });
     const preview = await fixtureApp.api<Operation>('/reviews/' + review.id + '/preview', 'POST');
     assert.equal(preview.requested.length, 2);
-    assert.match(preview.outcomes[0].result, /Mixed decisions/);
+    assert.match(preview.outcomes[0].result, /Another copy is not selected/);
     assert.deepEqual(service.events, []);
     const before = service.record('source').tracks.map(track => track.uri);
     await fixtureApp.api('/operations/' + preview.id + '/confirm', 'POST');
     const result = await fixtureApp.result(preview.id);
     assert.equal(result.status, 'complete', result.error);
     assert.equal(result.done, 2);
-    assert.deepEqual(service.record('playlist2').tracks.map(track => track.uri), before);
+    assert.equal(service.records.size, 2);
     assert.deepEqual(service.record('source').tracks.map(track => track.uri), before.filter((_, index) => index !== 1 && index !== 402));
-    assert.match(result.backupUrl!, /playlist2$/);
+    const refreshed = await fixtureApp.api<Review>('/reviews/' + review.id);
+    assert.equal(refreshed.source.tracks.length, 403);
+  
   } finally {
     await fixtureApp.app.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test('a failed backup and then a stale source leave the playlist unchanged', async t => {
+test('a stale source leaves the playlist unchanged', async t => {
   const { app, api, service, result } = fixture();
   t.after(() => app.close());
   const review = await api<Review>('/reviews', 'POST', { playlist: 'source' });
   await api('/reviews/' + review.id, 'PATCH', { version: 0, decision: 'remove', indices: [2] });
   const preview = await api<Operation>('/reviews/' + review.id + '/preview', 'POST');
-  service.failBackup = true;
-  await api('/operations/' + preview.id + '/confirm', 'POST');
-  assert.equal((await result(preview.id)).status, 'paused');
-  assert.equal(service.record('source').tracks.length, 405);
-  service.failBackup = false;
   service.record('source').tracks.push(fakeTrack(450));
   service.record('source').revision++;
-  await api('/operations/' + preview.id + '/retry', 'POST');
+  await api('/operations/' + preview.id + '/confirm', 'POST');
   assert.equal((await result(preview.id)).status, 'conflict');
+  assert.equal(service.record('source').tracks.length, 406);
   assert.ok(!service.events.includes('remove:source'));
 });
 
-test('restricted tracks are backed up and items without a Spotify ID never block or get removed', async t => {
+test('restricted tracks stay intact and items without a Spotify ID never block or get removed', async t => {
   const { app, api, service, result } = fixture(new FakeSpotify(3));
   t.after(() => app.close());
   service.record('source').tracks.push(
@@ -91,13 +89,11 @@ test('restricted tracks are backed up and items without a Spotify ID never block
   );
   const review = await api<Review>('/reviews', 'POST', { playlist: 'source' });
   const preview = await api<Operation>('/reviews/' + review.id + '/preview', 'POST', { indices: [0, 4] });
-  assert.deepEqual(preview.requested, ['1. Track 1 — Test Artist']);
+  assert.deepEqual(preview.requested, ['Track 1 — Test Artist']);
   assert.ok(preview.outcomes.some(item => item.label.startsWith('Local file') && /left in place/.test(item.result)));
-  assert.ok(preview.outcomes.some(item => /Not copied to the backup/.test(item.result)));
   await api('/operations/' + preview.id + '/confirm', 'POST');
   assert.equal((await result(preview.id)).status, 'complete');
-  const backup = [...service.records.values()].find(record => record.playlist.name.includes('backup'))!;
-  assert.deepEqual(backup.tracks.map(track => track.uri), ['spotify:track:T1', 'spotify:track:T2', 'spotify:track:T3', 'spotify:track:T400']);
+  assert.equal(service.records.size, 2);
   assert.deepEqual(service.record('source').tracks.map(track => track.title), ['Track 2', 'Track 3', 'Restricted track', 'Local file']);
 });
 
@@ -163,7 +159,7 @@ test('100 CSV tracks persist selection and matching, allow manual correction, an
   assert.doesNotMatch(exported.body, /Track 99/);
 });
 
-test('bulk move backs up, reconciles a lost destination response, and preserves order and repeated occurrences', async t => {
+test('bulk move reconciles a lost destination response and preserves order and repeated occurrences without backups', async t => {
   const { app, api, service, result } = fixture(new FakeSpotify(5));
   t.after(() => app.close());
   service.record('source').tracks = [fakeTrack(1), fakeTrack(2), fakeTrack(3), fakeTrack(1), fakeTrack(4)];
@@ -185,7 +181,7 @@ test('bulk move backs up, reconciles a lost destination response, and preserves 
   assert.equal(applied.done, 4);
   assert.deepEqual(service.record('source').tracks.map(track => track.uri), [fakeTrack(2).uri]);
   assert.deepEqual(service.record('dest').tracks.map(track => track.uri), [2, 1, 3, 1, 4].map(number => fakeTrack(number).uri));
-  assert.deepEqual(service.events, ['create:playlist2', 'add:playlist2', 'add:dest', 'remove:source']);
+  assert.deepEqual(service.events, ['add:dest', 'remove:source']);
 });
 
 test('Takeout library titles and video-only playlist rows can be matched and unavailable videos remain selectable for manual review', async t => {
@@ -225,7 +221,7 @@ test('review rejects an unowned source even when the playlist can be read', asyn
   assert.match(response.body, /playlist you own/);
 });
 
-test('unliking selected Liked Songs backs them up to a private playlist first', async t => {
+test('unliking selected Liked Songs removes them without creating a backup playlist', async t => {
   const { app, api, service, result } = fixture();
   t.after(() => app.close());
   const liked = await api<{ read: string }>('/liked');
@@ -235,11 +231,9 @@ test('unliking selected Liked Songs backs them up to a private playlist first', 
   await api('/operations/' + preview.id + '/confirm', 'POST');
   const done = await result(preview.id);
   assert.equal(done.status, 'complete');
-  assert.ok(done.backupUrl);
-  const backup = [...service.records.values()].find(record => record.playlist.name.startsWith('Liked Songs · backup'))!;
-  assert.deepEqual(backup.tracks.map(track => track.uri), ['spotify:track:T1', 'spotify:track:T2']);
   assert.equal(service.saved.size, 48);
-  assert.ok(service.events.indexOf('create:' + backup.playlist.id) < service.events.indexOf('unlike'));
+  assert.equal(service.records.size, 2);
+  assert.deepEqual(service.events, ['unlike']);
 });
 
 test('removing and moving tolerate Spotify reads that lag behind writes', async t => {
@@ -270,11 +264,31 @@ test('an operation stopped while Spotify catches up can be retried and finishes'
   const stopped = await result(removal.id);
   assert.equal(stopped.status, 'conflict');
   assert.match(stopped.error!, /has not confirmed/);
-  assert.equal(service.record('source').tracks.length, 120);
+  assert.equal(service.record('source').tracks.length, 119);
   service.catchUp();
   await api('/operations/' + removal.id + '/retry', 'POST');
   assert.equal((await result(removal.id)).status, 'complete');
   assert.equal(service.record('source').tracks.length, 119);
-  const backup = [...service.records.values()].find(record => record.playlist.name.includes('backup'))!;
-  assert.equal(backup.tracks.length, 120);
+  assert.deepEqual(service.events, ['remove:source']);
+  assert.equal(service.records.size, 2);
+});
+
+test('history returns only Spotify operations newest first and unchanged playlists reuse the saved copy', async t => {
+  const { app, api, service, result } = fixture(new FakeSpotify(5));
+  t.after(() => app.close());
+  const first = await api<Review>('/reviews', 'POST', { playlist: 'source', fresh: true });
+  const stateSpy = t.mock.method(service, 'state');
+  const reopened = await api<Review>('/reviews', 'POST', { playlist: 'source', fresh: true });
+  assert.equal(reopened.id, first.id);
+  assert.equal(stateSpy.mock.callCount(), 0);
+
+  const removal = await api<Operation>('/reviews/' + first.id + '/preview', 'POST', { indices: [0] });
+  await api('/operations/' + removal.id + '/confirm', 'POST');
+  assert.equal((await result(removal.id)).status, 'complete');
+
+  const history = await api<{ operations: Operation[] }>('/history');
+  assert.deepEqual(Object.keys(history), ['operations']);
+  assert.equal(history.operations.length, 1);
+  assert.equal(history.operations[0].id, removal.id);
+  assert.equal(history.operations[0].status, 'complete');
 });
