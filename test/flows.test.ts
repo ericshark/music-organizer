@@ -154,3 +154,56 @@ test('100 CSV tracks persist selection and matching, allow manual correction, an
   assert.match(exported.body, /"Mystery","Unknown"/);
   assert.doesNotMatch(exported.body, /Track 99/);
 });
+
+test('bulk move backs up, reconciles a lost destination response, and preserves order and repeated occurrences', async t => {
+  const { app, api, service, result } = fixture(new FakeSpotify(5));
+  t.after(() => app.close());
+  service.record('source').tracks = [fakeTrack(1), fakeTrack(2), fakeTrack(3), fakeTrack(1), fakeTrack(4)];
+  const review = await api<Review>('/reviews', 'POST', { playlist: 'source' });
+  const preview = await api<Operation>('/reviews/' + review.id + '/preview', 'POST', {
+    indices: [4, 3, 2, 1, 0],
+    destination: { id: 'dest' },
+  });
+  assert.equal(preview.kind, 'move');
+  assert.equal(preview.requested.length, 4);
+  assert.match(preview.outcomes[0].result, /left in source/);
+  service.loseAddResponseFor = 'dest';
+  await api('/operations/' + preview.id + '/confirm', 'POST');
+  assert.equal((await result(preview.id)).status, 'paused');
+  assert.equal(service.record('source').tracks.length, 5);
+  await api('/operations/' + preview.id + '/retry', 'POST');
+  const applied = await result(preview.id);
+  assert.equal(applied.status, 'complete', applied.error);
+  assert.equal(applied.done, 4);
+  assert.deepEqual(service.record('source').tracks.map(track => track.uri), [fakeTrack(2).uri]);
+  assert.deepEqual(service.record('dest').tracks.map(track => track.uri), [2, 1, 3, 1, 4].map(number => fakeTrack(number).uri));
+  assert.deepEqual(service.events, ['create:playlist2', 'add:playlist2', 'add:dest', 'remove:source']);
+});
+
+test('Takeout library titles and video-only playlist rows can be matched and unavailable videos remain selectable for manual review', async t => {
+  const { app, api } = fixture();
+  t.after(() => app.close());
+  t.mock.method(globalThis, 'fetch', async (url: URL) => {
+    assert.equal(url.origin + url.pathname, 'https://www.youtube.com/oembed');
+    const video = new URL(url.searchParams.get('url')!).searchParams.get('v');
+    if (video === 'track000001') return Response.json({ title: 'Track 1', author_name: 'Test Artist - Topic' });
+    if (video === 'track000003') return Response.json({ title: 'Track 3', author_name: 'Test Artist' });
+    return new Response(null, { status: 404 });
+  });
+  const library = await api<ImportDraft>('/imports', 'POST', { csv: 'Video ID,Song Title,Album Title,Artist Name\ntrack000002,Track 2,Test Album,Test Artist' });
+  const known = await api<ImportRow>('/imports/' + library.id + '/match', 'POST', { row: 2 });
+  assert.equal(known.status, 'matched');
+
+  const playlist = await api<ImportDraft>('/imports', 'POST', {
+    csv: 'Video ID,Playlist Video Creation Timestamp\ntrack000001,2026-11-30\ntrack000003,2026-11-30\ntrack000004,2026-11-30',
+  });
+  assert.equal(playlist.rows.length, 3);
+  const resolved = await api<ImportRow>('/imports/' + playlist.id + '/match', 'POST', { row: 2 });
+  assert.equal(resolved.status, 'matched');
+  const ambiguous = await api<ImportRow>('/imports/' + playlist.id + '/match', 'POST', { row: 3 });
+  assert.equal(ambiguous.status, 'review');
+  assert.equal(ambiguous.selected, undefined);
+  const missing = await api<ImportRow>('/imports/' + playlist.id + '/match', 'POST', { row: 4 });
+  assert.equal(missing.status, 'missing');
+  assert.equal(missing.videoId, 'track000004');
+});

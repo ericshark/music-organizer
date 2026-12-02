@@ -25,6 +25,7 @@ export class FakeSpotify implements MusicService {
   readonly records = new Map<string, { playlist: Playlist; revision: number; tracks: Track[] }>();
   failBackup = false;
   loseAddResponse = false;
+  loseAddResponseFor?: string;
   lostCreateResponse = false;
   ambiguous = false;
   searchResults?: Track[];
@@ -81,8 +82,9 @@ export class FakeSpotify implements MusicService {
     const record = this.record(id);
     record.tracks.push(...uris.map(uri => this.catalog.get(uri)!));
     record.revision++;
-    if (this.loseAddResponse) {
+    if (this.loseAddResponse || this.loseAddResponseFor === id) {
       this.loseAddResponse = false;
+      this.loseAddResponseFor = undefined;
       throw new Failure('Response vanished.', 503, true);
     }
     return (await this.metadata(id)).snapshot;

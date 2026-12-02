@@ -74,7 +74,7 @@ export function TransferPage({ playlists, initial, onPreview }: {
     {!focused && <ErrorNote error={action.error} />}
     {!draft ? <section className="panel import-panel">
       <div className="import-icon"><FileUp size={28} /></div><h2>Import a track list</h2>
-      <p>Choose a CSV with title and artist columns. Album and duration in milliseconds are optional.</p>
+      <p>Unzip your Google Takeout download and choose the CSV for the playlist or music library. You can also use a CSV with title and artist columns.</p>
       <label>Track list CSV<input type="file" accept=".csv,text/csv" onChange={event => setFile(event.target.files?.[0])} /></label>
       <div className="actions"><button className="primary" disabled={!file || action.busy} onClick={importFile}>Load track list</button>
         <button className="secondary" onClick={downloadCsv}><Download size={17} /> Download CSV template</button></div>
@@ -95,9 +95,9 @@ export function TransferPage({ playlists, initial, onPreview }: {
           <thead><tr><th scope="col">Select</th><th scope="col">Source track</th><th scope="col">Spotify match</th><th scope="col">Status</th><th scope="col">Action</th></tr></thead>
           <tbody>{rows.map(row => <tr key={row.id}>
             <td><input type="checkbox" aria-label={`Select row ${row.id}`} disabled={action.busy} checked={selected.has(row.id)} onChange={event => choose([row.id], event.target.checked)} /></td>
-            <td><strong>{row.title}</strong><small>{row.artist}{row.album ? ` · ${row.album}` : ''}{row.duration ? ` · ${duration(row.duration)}` : ''}</small></td>
+            <td><strong>{row.title || 'YouTube video ' + row.videoId}</strong><small>{row.artist}{row.album ? ` · ${row.album}` : ''}{row.duration ? ` · ${duration(row.duration)}` : ''}</small>{row.videoId && <a className="external" href={`https://music.youtube.com/watch?v=${row.videoId}`} target="_blank" rel="noreferrer">Open source</a>}</td>
             <td>{row.selected ? <TrackName track={row.selected} /> : '—'}</td><td>{labels[row.status]}</td>
-            <td><button className="secondary" disabled={action.busy} onClick={() => { setActive(row.id); setQuery(`${row.title} ${row.artist}`); }}>Review match</button></td>
+            <td><button className="secondary" disabled={action.busy} onClick={() => { setActive(row.id); setQuery(`${row.title} ${row.artist}`.trim()); }}>Review match</button></td>
           </tr>)}</tbody></table></div> : <p className="empty">No tracks in this view.</p>}
       </section>
       <section className="panel transfer-footer"><DestinationPicker playlists={playlists} value={destination} onChange={setDestination} />
@@ -108,7 +108,7 @@ export function TransferPage({ playlists, initial, onPreview }: {
       </section>
       <a className="back" href="/transfer">Import another list</a>
     </>}
-    {focused && <Dialog title={focused.title} onClose={() => setActive(undefined)}>
+    {focused && <Dialog title={focused.title || 'Find a Spotify match'} onClose={() => setActive(undefined)}>
       <p className="muted">{focused.artist}{focused.album ? ' · ' + focused.album : ''}</p>
       <ErrorNote error={action.error} />
       <form className="toolbar" onSubmit={event => { event.preventDefault(); review('search'); }}>

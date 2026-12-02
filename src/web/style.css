@@ -149,3 +149,24 @@ dialog .toolbar { padding-inline: 0; align-items: end; }
   .review-footer .primary { margin-left: 0; }
   th, td { padding-inline: 8px; }
 }
+
+.playlist-name {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font-weight: 700;
+  text-align: left;
+}
+.playlist-name:hover { text-decoration: underline; }
+.playlist-tracks tbody tr[data-selected="true"] { background: #e7eee0; }
+.playlist-tracks .track-play { min-height: 32px; min-width: 32px; padding: 5px; }
+.playlist-tracks .track-play[aria-pressed="true"] { background: var(--teal); color: #fff; }
+.bulk-toolbar { border-top: 1px solid var(--line); }
+.bulk-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-left: auto; }
+.playlist-player { padding: 10px 14px 0; }
+.player-header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 8px; }
+.playlist-player iframe { border: none; border-radius: 8px; }
+@media (max-width: 700px) {
+  .bulk-actions { margin-left: 0; }
+}

@@ -4,14 +4,17 @@ import { Failure, aliases, spotifyUri, uriOf, type MusicService } from './spotif
 import { Store } from './store.ts';
 
 type Planned = { uri: string; label: string };
-type PlaylistStep = { kind: 'add' | 'remove'; playlist: Playlist; before: string[]; after: string[]; snapshot: string; batch: Planned[] };
+type PlaylistRecord = { playlist: Playlist; snapshot: string; uris: string[] };
+type PlaylistStep = { list?: 'backup' | 'moveSource'; kind: 'add' | 'remove'; playlist: Playlist; before: string[]; after: string[]; snapshot: string; batch: Planned[] };
 type Step = PlaylistStep | { kind: 'create'; name: string; backup: boolean; created?: Playlist } | { kind: 'unlike'; batch: Planned[] };
 type Destination = { id: string } | { name: string };
 
 export type Job = Operation & {
   destination?: Destination;
-  current?: { playlist: Playlist; snapshot: string; uris: string[] };
-  backup?: { playlist: Playlist; snapshot: string; uris: string[] };
+  current?: PlaylistRecord;
+  backup?: PlaylistRecord;
+  moveSource?: PlaylistRecord;
+  moveRemovals?: Planned[];
   review?: { id: string; version: number };
   source?: string[];
   todo: Planned[];
@@ -34,7 +37,7 @@ export class Operations {
 
   public(job: Job): Operation {
     return {
-      id: job.id, kind: job.kind, status: job.status, target: job.target, requested: job.requested,
+      id: job.id, kind: job.kind, status: job.status, target: job.target, sourceName: job.sourceName, reviewId: job.review?.id, requested: job.requested,
       outcomes: job.outcomes, reviewCounts: job.reviewCounts, done: job.done, targetUrl: job.targetUrl, backupUrl: job.backupUrl, error: job.error,
     };
   }
@@ -60,10 +63,11 @@ export class Operations {
     return { id: randomUUID(), kind, target, status: 'preview', requested: [], outcomes: [], done: 0, todo: [], added: [], expires: Date.now() + 30 * 60_000 };
   }
 
-  async cleanup(review: Review) {
+  async cleanup(review: Review, selected?: number[], destination?: Destination) {
     const live = await this.spotify.metadata(review.source.playlist.id);
     if (live.snapshot !== review.source.snapshot) throw new Failure('Spotify changed this playlist. Start a fresh review to apply changes.', 409);
 
+    if (destination && selected) return this.move(review, selected, destination, live);
     const job = this.draft('cleanup', live.playlist.name);
     job.review = { id: review.id, version: review.version };
     job.source = ordered(review.source);
@@ -72,30 +76,68 @@ export class Operations {
       counts[decision]++;
       counts.unreviewed--;
     }
-    job.reviewCounts = counts;
+    if (!selected) job.reviewCounts = counts;
     job.current = { ...live, uris: job.source };
     job.targetUrl = live.playlist.url;
+    const eligible = this.selectedTracks(review, new Set(selected ?? Object.keys(review.decisions)
+      .filter(index => review.decisions[Number(index)] === 'remove').map(Number)), job);
+    job.todo = [...new Map(eligible.map(({ uri, track }) => [uri, { uri, label: label(track) }])).values()];
+    job.requested = eligible.map(({ index, track }) => `${index + 1}. ${label(track)}`);
+    this.checkBackup(review, job.todo.length);
+    this.save(job);
+    return this.public(job);
+  }
+
+  private selectedTracks(review: Review, selected: Set<number>, job: Job) {
     const groups = new Map<string, number[]>();
-    for (const [index, uri] of job.source.entries()) {
+    for (const [index, track] of review.source.tracks.entries()) {
+      const uri = uriOf(track) ?? '';
       const group = groups.get(uri);
       if (group) group.push(index);
       else groups.set(uri, [index]);
     }
-    for (const [uri, indices] of groups) {
-      const chosen = indices.filter(index => review.decisions[index] === 'remove');
-      if (!chosen.length) continue;
-      const name = label(review.source.tracks[indices[0]]);
-      if (chosen.length !== indices.length) {
-        job.outcomes.push({ label: name, result: 'Mixed decisions · left in place' });
-        continue;
+    for (const [uri, group] of groups) {
+      if (group.some(index => selected.has(index)) && group.some(index => !selected.has(index))) {
+        job.outcomes.push({ label: label(review.source.tracks[group[0]]), result: 'Mixed decisions · left in place' });
+        groups.delete(uri);
       }
-      job.todo.push({ uri, label: name });
-      job.requested.push(...chosen.map(index => `${index + 1}. ${label(review.source.tracks[index])}`));
     }
-    if (job.todo.length && review.source.tracks.some(track => !track.available || !spotifyUri.test(uriOf(track) ?? ''))) {
-      const blocked = review.source.tracks.find(track => !track.available || !spotifyUri.test(uriOf(track) ?? ''))!;
-      throw new Failure(`A complete Spotify backup is unavailable. Check “${blocked.title}” in the source playlist.`, 409);
+    return review.source.tracks.flatMap((track, index) => {
+      const uri = uriOf(track) ?? '';
+      return selected.has(index) && groups.has(uri) ? [{ track, uri, index }] : [];
+    });
+  }
+
+  private checkBackup(review: Review, changes: number) {
+    const blocked = review.source.tracks.find(track => !track.available || !spotifyUri.test(uriOf(track) ?? ''));
+    if (changes && blocked) throw new Failure(`A complete Spotify backup is unavailable. Check “${blocked.title}” in the source playlist.`, 409);
+  }
+
+  private async move(review: Review, indices: number[], destination: Destination, live: Awaited<ReturnType<MusicService['metadata']>>) {
+    if ('id' in destination && destination.id === live.playlist.id) throw new Failure('Choose a different destination playlist.');
+    const state = 'id' in destination ? await this.spotify.state(destination.id) : undefined;
+    const job = this.draft('move', state?.playlist.name ?? ('name' in destination ? destination.name : 'Playlist'));
+    job.destination = destination;
+    job.sourceName = live.playlist.name;
+    job.review = { id: review.id, version: review.version };
+    job.source = ordered(review.source);
+    job.moveSource = { ...live, uris: job.source };
+    if (state) {
+      job.current = { playlist: state.playlist, snapshot: state.snapshot, uris: ordered(state) };
+      job.targetUrl = state.playlist.url;
     }
+    const present = new Set(state?.tracks.flatMap(aliases));
+    const selected = this.selectedTracks(review, new Set(indices), job);
+    const alreadyPresent = new Set(selected.filter(({ track }) => aliases(track).some(uri => present.has(uri))).map(({ uri }) => uri));
+    const eligible = selected.filter(({ track, uri }) => {
+      if (!alreadyPresent.has(uri)) return true;
+      job.outcomes.push({ label: label(track), result: 'Already in destination · left in source' });
+      return false;
+    });
+    this.checkBackup(review, eligible.length);
+    job.todo = eligible.map(({ uri, track }) => ({ uri, label: label(track) }));
+    job.moveRemovals = [...new Map(job.todo.map(item => [item.uri, item])).values()];
+    job.requested = job.todo.map(item => item.label);
     this.save(job);
     return this.public(job);
   }
@@ -154,7 +196,7 @@ export class Operations {
     const job = this.get(id);
     if (job.status !== (retry ? 'paused' : 'preview')) throw new Failure('This operation cannot be started again.', 409);
     if (!retry && Date.now() > job.expires) throw new Failure('This preview expired. Create a fresh preview.', 409);
-    if (!job.todo.length && !job.pending) throw new Failure('There are no changes to apply.');
+    if (!job.todo.length && !job.moveRemovals?.length && !job.pending) throw new Failure('There are no changes to apply.');
     if (job.review) {
       const draft = this.store.get<Review>('review:' + job.review.id);
       if (draft?.version !== job.review.version || draft.closed) throw new Failure('The review changed. Create a fresh preview.', 409);
@@ -196,18 +238,27 @@ export class Operations {
 
   private finish(job: Job, step: PlaylistStep, state: PlaylistState) {
     const record = { playlist: state.playlist, snapshot: state.snapshot, uris: step.after };
-    if (job.kind === 'cleanup' && step.kind === 'add') {
+    if (step.list === 'backup' || (job.kind === 'cleanup' && step.kind === 'add')) {
       job.backup = record;
     } else {
-      job.current = record;
+      if (step.list === 'moveSource') job.moveSource = record;
+      else job.current = record;
       const completed = new Set(step.batch.map(item => item.uri));
-      job.todo = job.todo.filter(item => !completed.has(item.uri));
-      if (step.kind === 'add') job.added.push(...step.batch);
-      job.done += step.kind === 'remove' ? step.before.length - step.after.length : step.batch.length;
+      if (step.list === 'moveSource') {
+        job.moveRemovals = job.moveRemovals?.filter(item => !completed.has(item.uri));
+      } else if (step.kind === 'add') {
+        job.todo = job.todo.slice(step.batch.length);
+        if (job.kind === 'copy') job.added.push(...step.batch);
+      } else {
+        job.todo = job.todo.filter(item => !completed.has(item.uri));
+      }
+      if (job.kind !== 'move' || step.kind === 'remove') {
+        job.done += step.kind === 'remove' ? step.before.length - step.after.length : step.batch.length;
+      }
       const outcomes = step.kind === 'remove'
         ? step.before.flatMap(uri => {
           const item = step.batch.find(candidate => candidate.uri === uri);
-          return item ? [{ label: item.label, result: 'Removed from playlist' }] : [];
+          return item ? [{ label: item.label, result: job.kind === 'move' ? 'Moved · removed from source' : 'Removed from playlist' }] : [];
         })
         : step.batch.map(item => ({ label: item.label, result: 'Added' }));
       job.outcomes.push(...outcomes);
@@ -257,13 +308,14 @@ export class Operations {
     await this.reconcile(job);
   }
 
-  private async playlistBatch(job: Job, current: NonNullable<Job['current']>, batch: Planned[], kind: PlaylistStep['kind']) {
-    if (job.kind === 'cleanup' && kind === 'remove' && job.backup) await this.checked(job.backup);
+  private async playlistBatch(job: Job, current: NonNullable<Job['current']>, batch: Planned[], kind: PlaylistStep['kind'], list?: PlaylistStep['list']) {
+    if (kind === 'remove' && job.backup) await this.checked(job.backup);
+    if (list === 'moveSource' && job.current) await this.checked(job.current);
     await this.checked(current);
     const uris = batch.map(item => item.uri);
     const removals = new Set(uris);
     const after = kind === 'add' ? [...current.uris, ...uris] : current.uris.filter(uri => !removals.has(uri));
-    const step: PlaylistStep = { kind, playlist: current.playlist, snapshot: current.snapshot, before: current.uris, after, batch };
+    const step: PlaylistStep = { kind, list, playlist: current.playlist, snapshot: current.snapshot, before: current.uris, after, batch };
     const snapshot = await this.send(job, step, () => kind === 'add'
       ? this.spotify.add(current.playlist.id, uris)
       : this.spotify.remove(current.playlist.id, uris, current.snapshot));
@@ -274,22 +326,39 @@ export class Operations {
     this.finish(job, step, state);
   }
 
+  private async backupSource(job: Job, source: string[], name: string) {
+    if (!job.backup) {
+      const suffix = ` · backup ${job.id.slice(0, 8)}`;
+      await this.create(job, name.slice(0, 100 - suffix.length) + suffix, true);
+    }
+    while (job.backup!.uris.length < source.length) {
+      const start = job.backup!.uris.length;
+      await this.playlistBatch(job, job.backup!, source.slice(start, start + 100).map(uri => ({ uri, label: uri })), 'add', 'backup');
+    }
+    await this.checked(job.backup!);
+    job.backupUrl = job.backup!.playlist.url;
+    this.save(job);
+  }
+
   private async run(job: Job) {
     await this.reconcile(job);
-    if (job.kind === 'cleanup' && job.source && job.current) {
-      await this.checked(job.current);
-      if (!job.backup) {
-        const suffix = ` · backup ${job.id.slice(0, 8)}`;
-        await this.create(job, job.target.slice(0, 100 - suffix.length) + suffix, true);
+    if ((job.kind === 'cleanup' || job.kind === 'move') && job.source) {
+      const source = job.moveSource ?? job.current!;
+      await this.checked(source);
+      if (job.kind === 'move' && job.current) await this.checked(job.current);
+      await this.backupSource(job, job.source, source.playlist.name);
+      if (job.kind === 'move') {
+        if (!job.current && job.destination && 'name' in job.destination) await this.create(job, job.destination.name);
+        while (job.todo.length) {
+          await this.checked(source);
+          await this.playlistBatch(job, job.current!, job.todo.slice(0, 100), 'add');
+        }
+        while (job.moveRemovals?.length) {
+          await this.playlistBatch(job, job.moveSource!, job.moveRemovals.slice(0, 100), 'remove', 'moveSource');
+        }
+      } else {
+        while (job.todo.length) await this.playlistBatch(job, job.current!, job.todo.slice(0, 100), 'remove');
       }
-      while (job.backup!.uris.length < job.source.length) {
-        const start = job.backup!.uris.length;
-        await this.playlistBatch(job, job.backup!, job.source.slice(start, start + 100).map(uri => ({ uri, label: uri })), 'add');
-      }
-      await this.checked(job.backup!);
-      job.backupUrl = job.backup!.playlist.url;
-      this.save(job);
-      while (job.todo.length) await this.playlistBatch(job, job.current, job.todo.slice(0, 100), 'remove');
       const review = this.store.get<Review>('review:' + job.review!.id);
       if (review && review.version === job.review!.version) this.store.put('review:' + review.id, { ...review, closed: true });
     } else if (job.kind === 'unlike' && job.destination && 'id' in job.destination) {

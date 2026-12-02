@@ -1,7 +1,7 @@
 import { useEffect, useEffectEvent, useMemo, useState } from 'react';
-import { ArrowLeft, ArrowRight, Check, ListMusic, RotateCcw, SkipForward, Trash2 } from 'lucide-react';
-import type { Decision, Operation, Playlist, Review } from '../model.ts';
-import { api, Artwork, duration, ErrorNote, PageTitle, SpotifyLink, TrackName, useAction } from './ui.tsx';
+import { ArrowLeft, ArrowRight, Check, ArrowRightLeft, ListMusic, Play, RotateCcw, SkipForward, Trash2 } from 'lucide-react';
+import type { Decision, Operation, Playlist, Review, Track } from '../model.ts';
+import { api, Artwork, DestinationPicker, Dialog, duration, ErrorNote, PageTitle, SpotifyLink, TrackName, useAction, type Destination } from './ui.tsx';
 
 const choices = [
   { decision: 'keep', name: 'Keep', key: 'K', Icon: Check },
@@ -21,7 +21,10 @@ export function ReviewPage({ playlists, initial, onPreview, modal }: {
   playlists: Playlist[]; initial: URLSearchParams; onPreview: (operation: Operation) => void; modal: boolean;
 }) {
   const [review, setReview] = useState<SavedReview>();
-  const [table, setTable] = useState(false);
+  const [focused, setFocused] = useState(false);
+  const [playing, setPlaying] = useState<number>();
+  const [choosingDestination, setChoosingDestination] = useState(false);
+  const [destination, setDestination] = useState<Destination>({ name: '' });
   const [selected, setSelected] = useState<Set<number>>(new Set());
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState('all');
@@ -34,6 +37,7 @@ export function ReviewPage({ playlists, initial, onPreview, modal }: {
         : await api<Review>('/reviews', 'POST', { playlist: key, fresh });
       setReview({ ...draft, undoCount: draft.undo.length });
       setSelected(new Set());
+      setPlaying(undefined);
       window.history.replaceState(null, '', '/review?draft=' + draft.id);
     });
   }
@@ -47,11 +51,13 @@ export function ReviewPage({ playlists, initial, onPreview, modal }: {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const reloadReview = useEffectEvent(() => { if (review) open(review.id, true); });
+  const reloadReview = useEffectEvent((event: Event) => {
+    if (review && (event as CustomEvent<string>).detail === review.id) open(review.source.playlist.id, false, true);
+  });
   useEffect(() => {
-    const reload = () => reloadReview();
-    window.addEventListener('spotify-cleanup-complete', reload);
-    return () => window.removeEventListener('spotify-cleanup-complete', reload);
+    const reload = (event: Event) => reloadReview(event);
+    window.addEventListener('spotify-review-complete', reload);
+    return () => window.removeEventListener('spotify-review-complete', reload);
   }, []);
 
   const tracks = review?.source.tracks;
@@ -93,7 +99,7 @@ export function ReviewPage({ playlists, initial, onPreview, modal }: {
   }
 
   const shortcuts = useEffectEvent((event: KeyboardEvent) => {
-    if (!review || review.closed || modal || action.busy || event.repeat || event.altKey || event.metaKey || event.ctrlKey ||
+    if (!focused || !review || review.closed || modal || choosingDestination || action.busy || event.repeat || event.altKey || event.metaKey || event.ctrlKey ||
       (event.target instanceof HTMLElement && (event.target.closest('input, select, textarea, button, a, dialog') || event.target.isContentEditable))) return;
     const key = event.key.toLowerCase();
     const choice = choices.find(item => item.key.toLowerCase() === key);
@@ -111,12 +117,13 @@ export function ReviewPage({ playlists, initial, onPreview, modal }: {
   }, []);
 
   if (!review || !tracks) return <>
-    <PageTitle title="Review playlists">Choose a playlist to review one track at a time.</PageTitle>
+    <PageTitle title="Review playlists">Open a playlist to listen and manage its tracks.</PageTitle>
     <ErrorNote error={action.error} />
     {action.busy && <p role="status">Loading playlist…</p>}
     <section className="panel">
       {playlists.length ? playlists.map(playlist => <div className="library-row" key={playlist.id}>
-        <Artwork src={playlist.artwork} href={playlist.url} /><div className="grow"><strong>{playlist.name}</strong><small>{playlist.owner}</small></div>
+        <Artwork src={playlist.artwork} href={playlist.url} /><div className="grow">{playlist.access === 'followed' ? <strong>{playlist.name}</strong> :
+          <button className="playlist-name" disabled={action.busy} onClick={() => open(playlist.id)}>{playlist.name}</button>}<small>{playlist.owner}</small></div>
         {playlist.access === 'followed' ? <small>Contents restricted by Spotify</small>
           : <button className="secondary" disabled={action.busy} onClick={() => open(playlist.id)}>Review <ArrowRight size={16} /></button>}
       </div>) : <p className="muted">No playlists available.</p>}
@@ -127,16 +134,35 @@ export function ReviewPage({ playlists, initial, onPreview, modal }: {
   const counts = { keep: 0, remove: 0, skip: 0 };
   for (const decision of Object.values(review.decisions)) counts[decision]++;
   const reviewed = counts.keep + counts.remove + counts.skip;
-  const rows = table ? tracks.map((track, index) => ({ track, index })).filter(({ track, index }) =>
+  const rows = tracks.map((track, index) => ({ track, index })).filter(({ track, index }) =>
     (filter === 'all' || (review.decisions[index] ?? 'unreviewed') === filter) &&
-    `${track.title} ${track.artist} ${track.album}`.toLowerCase().includes(query.toLowerCase())) : [];
+    `${track.title} ${track.artist} ${track.album}`.toLowerCase().includes(query.toLowerCase()));
   if (sort !== 'order') rows.sort((a, b) => (sort === 'title' ? a.track.title.localeCompare(b.track.title) : a.track.artist.localeCompare(b.track.artist)));
+  function select(indices: number[], checked: boolean) {
+    setSelected(previous => {
+      const next = new Set(previous);
+      for (const index of indices) checked ? next.add(index) : next.delete(index);
+      return next;
+    });
+  }
+  function previewSelection(target?: Destination) {
+    void action.run(async () => {
+      const operation = await api<Operation>('/reviews/' + review!.id + '/preview', 'POST', { indices: [...selected], destination: target });
+      setChoosingDestination(false);
+      onPreview(operation);
+    });
+  }
   return <>
     <a className="back" href="/review"><ArrowLeft size={16} /> Playlists</a>
     <PageTitle title={review.source.playlist.name}>{review.closed ? 'Cleanup complete' : 'Playlist review'} · {tracks.length} tracks</PageTitle>
     <ErrorNote error={action.error} />
     {action.error && <button className="secondary recovery" disabled={action.busy} onClick={() => open(review.source.playlist.id, false, true)}>Start fresh review</button>}
-    <section className="panel review-progress">
+    <div className="review-footer">
+      <button className="secondary" onClick={() => setFocused(!focused)}><ListMusic size={18} /> {focused ? 'Playlist view' : 'Track-by-track review'}</button>
+      {counts.remove > 0 && <button className="secondary" disabled={action.busy || review.closed}
+        onClick={() => void action.run(async () => onPreview(await api('/reviews/' + review.id + '/preview', 'POST')))}>Preview marked removals <ArrowRight size={17} /></button>}
+    </div>
+    {focused && <><section className="panel review-progress">
       <div><strong>{reviewed} of {tracks.length} reviewed</strong><small>{tracks.length - reviewed} remaining · {counts.skip} to revisit</small></div>
       <progress aria-label="Review progress" max={tracks.length || 1} value={reviewed} />
     </section>
@@ -161,38 +187,67 @@ export function ReviewPage({ playlists, initial, onPreview, modal }: {
         </div>
       </div>
     </section> : <p className="notice">This playlist is empty.</p>}
-    <div className="review-footer">
-      <button className="secondary" onClick={() => setTable(!table)}><ListMusic size={18} /> {table ? 'Hide track table' : 'Show track table'}</button>
-      <span className="muted">{counts.keep} keep · {counts.remove} remove · {counts.skip} skip</span>
-      <button className="primary" disabled={action.busy || review.closed || !counts.remove}
-        onClick={() => void action.run(async () => onPreview(await api('/reviews/' + review.id + '/preview', 'POST')))}>Preview cleanup <ArrowRight size={17} /></button>
-    </div>
-    {table && <section className="panel">
+    </>}
+    {playing !== undefined && tracks[playing] && <PlaylistPlayer track={tracks[playing]} close={() => setPlaying(undefined)} />}
+    <section className="panel playlist-tracks">
       <div className="toolbar"><label>Search tracks<input value={query} onChange={event => setQuery(event.target.value)} /></label>
         <label>Decision<select value={filter} onChange={event => setFilter(event.target.value)}>{['all', 'keep', 'remove', 'skip', 'unreviewed'].map(value =>
           <option key={value} value={value}>{value === 'all' ? 'All decisions' : value}</option>)}</select></label>
         <label>Sort<select value={sort} onChange={event => setSort(event.target.value)}><option value="order">Playlist order</option><option value="title">Title</option><option value="artist">Artist</option></select></label>
       </div>
-      <div className="toolbar">
-        <label className="check"><input type="checkbox" checked={Boolean(rows.length) && rows.every(row => selected.has(row.index))}
-          onChange={event => setSelected(previous => {
-            const next = new Set(previous);
-            for (const row of rows) event.target.checked ? next.add(row.index) : next.delete(row.index);
-            return next;
-          })} /> Select all results</label>
-        {choices.map(({ decision, name }) => <button className="secondary" key={decision} disabled={action.busy || review.closed || !selected.size}
-          onClick={() => { change({ indices: [...selected], decision }); setSelected(new Set()); }}>{name} selected</button>)}
+      <div className="toolbar bulk-toolbar">
+        <label className="check"><input type="checkbox" disabled={!rows.length || review.closed}
+          checked={Boolean(rows.length) && rows.every(row => selected.has(row.index))}
+          onChange={event => select(rows.map(row => row.index), event.target.checked)} /> Select all results</label>
+        <span className="muted" aria-live="polite">{selected.size} selected</span>
+        {selected.size > 0 && <button className="secondary" onClick={() => setSelected(new Set())}>Clear selection</button>}
+        <div className="bulk-actions">
+          <button className="secondary" disabled={action.busy || review.closed || !selected.size}
+            onClick={() => { setDestination({ name: '' }); setChoosingDestination(true); }}><ArrowRightLeft size={16} /> Move to playlist</button>
+          <button className="danger" disabled={action.busy || review.closed || !selected.size}
+            onClick={() => previewSelection()}><Trash2 size={16} /> Remove selected</button>
+        </div>
       </div>
-      <div className="table-wrap"><table><thead><tr><th scope="col">Select</th><th scope="col">Track</th><th scope="col">Album</th><th scope="col">Decision</th><th scope="col">Review</th></tr></thead>
-        <tbody>{rows.map(({ track, index }) => <tr key={index}><td><input type="checkbox" aria-label={`Select ${track.title} at ${index + 1}`} checked={selected.has(index)}
-          onChange={event => setSelected(previous => {
-            const next = new Set(previous);
-            event.target.checked ? next.add(index) : next.delete(index);
-            return next;
-          })} /></td><td><TrackName track={track} /></td><td>{track.album}</td>
-          <td>{review.decisions[index] ?? 'Unreviewed'}{duplicateCounts.get(track.original ?? track.uri ?? '')! > 1 && <small>Repeated track</small>}</td>
-          <td><button className="secondary" disabled={action.busy || review.closed} onClick={() => change({ cursor: index })}>Go to {index + 1}</button></td></tr>)}</tbody></table></div>
-      {!rows.length && <p className="empty">No tracks match these filters.</p>}
-    </section>}
+      <div className="table-wrap"><table><thead><tr>
+        <th scope="col">Select</th><th scope="col">Play</th><th scope="col">Track</th><th scope="col">Album</th><th scope="col">Time</th><th scope="col">Decision</th>
+      </tr></thead><tbody>{rows.map(({ track, index }) => <tr key={index} data-selected={selected.has(index)}>
+        <td><input type="checkbox" aria-label={`Select ${track.title} at ${index + 1}`} disabled={review.closed} checked={selected.has(index)}
+          onChange={event => select([index], event.target.checked)} /></td>
+        <td><button className="icon track-play" disabled={!spotifyTrack(track)}
+          aria-label={`Play ${track.title}`} aria-pressed={playing === index} onClick={() => setPlaying(index)}><Play size={16} /></button></td>
+        <td><TrackName track={track} /></td><td>{track.album}</td><td>{duration(track.duration)}</td>
+        <td>{review.decisions[index] ?? '—'}{(duplicateCounts.get(track.original ?? track.uri ?? '') ?? 0) > 1 && <small>Repeated track</small>}</td>
+      </tr>)}</tbody></table></div>
+      {!rows.length && <p className="empty">{tracks.length ? 'No tracks match these filters.' : 'This playlist is empty.'}</p>}
+    </section>
+    {choosingDestination && <Dialog title={`Move ${selected.size} ${selected.size === 1 ? 'track' : 'tracks'}`} onClose={() => setChoosingDestination(false)}>
+      <p>Choose where to add the selected tracks. Music Organizer verifies the destination before removing anything from this playlist.</p>
+      <ErrorNote error={action.error} />
+      <DestinationPicker playlists={playlists.filter(playlist => playlist.id !== review.source.playlist.id)} value={destination} onChange={setDestination} />
+      <div className="actions"><button className="primary" disabled={action.busy || ('name' in destination && !destination.name.trim())}
+        onClick={() => previewSelection(destination)}>Preview move</button></div>
+    </Dialog>}
   </>;
+}
+
+function spotifyTrack(track: Track) {
+  return /^spotify:(track|episode):([A-Za-z0-9]+)$/.exec(track.uri ?? '');
+}
+
+function PlaylistPlayer({ track, close }: { track: Track; close: () => void }) {
+  const match = spotifyTrack(track);
+  if (!match) return null;
+  const [, kind, id] = match;
+  return <section className="panel playlist-player" aria-label="Spotify player">
+    <div className="player-header">
+      <strong>{track.title}</strong>
+      <div className="actions">
+        <a className="secondary" href={`spotify:${kind}:${id}`}>Open Spotify desktop</a>
+        <SpotifyLink url={track.url ?? `https://open.spotify.com/${kind}/${id}`}>Open web player</SpotifyLink>
+        <button className="secondary" onClick={close}>Close player</button>
+      </div>
+    </div>
+    <iframe key={id} title={`Spotify player for ${track.title}`} src={`https://open.spotify.com/embed/${kind}/${id}`}
+      allow="autoplay; clipboard-write; encrypted-media; fullscreen; picture-in-picture" height="152" width="100%" />
+  </section>;
 }

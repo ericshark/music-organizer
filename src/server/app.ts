@@ -4,7 +4,7 @@ import Fastify from 'fastify';
 import staticFiles from '@fastify/static';
 import { z } from 'zod';
 import type { ImportDraft, Review } from '../model.ts';
-import { classify, readCsv, unmatchedCsv } from './import.ts';
+import { classify, readCsv, unmatchedCsv, youtubeMetadata } from './import.ts';
 import { Operations, type Job } from './operations.ts';
 import { Failure, Spotify, type MusicService, type Profile, type Token } from './spotify.ts';
 import { Store } from './store.ts';
@@ -168,7 +168,9 @@ export function createApp({ store, clientId, origin, service, assets }: {
   app.post('/api/reviews/:id/preview', request => {
     const draft = getReview(id.parse((request.params as { id: string }).id));
     if (draft.closed) throw new Failure('This review is complete.', 409);
-    return operations.cleanup(draft);
+    const input = z.object({ indices: selection.optional(), destination: destination.optional() }).parse(request.body ?? {});
+    if (input.destination && !input.indices?.length) throw new Failure('Select tracks to move.');
+    return operations.cleanup(draft, input.indices, input.destination);
   });
 
   app.post('/api/copy/preview', request => {
@@ -209,12 +211,21 @@ export function createApp({ store, clientId, origin, service, assets }: {
     if (matching.has(key)) throw new Failure('Already matching this row.', 409);
     matching.add(key);
     try {
+      const needsMetadata = row.videoId && (!row.title || !row.artist);
+      const metadata = needsMetadata ? await youtubeMetadata(row.videoId!) : undefined;
+      const title = row.title || metadata?.title || '';
+      const artist = row.artist || metadata?.artist || '';
       const clean = (value: string) => value.replaceAll('"', '').slice(0, 200);
-      let tracks = await music.search(`track:"${clean(row.title)}" artist:"${clean(row.artist)}"`);
-      if (!tracks.length) tracks = await music.search(`${clean(row.title)} ${clean(row.artist)}`);
+      let tracks = title && artist ? await music.search(`track:"${clean(title)}" artist:"${clean(artist)}"`) : [];
+      if (!tracks.length && title) tracks = await music.search(`${clean(title)} ${clean(artist)}`.trim());
+      const match = classify({ ...row, title, artist }, tracks);
+      if (metadata && !metadata.topic) {
+        const candidates = tracks.filter(track => track.available && track.uri);
+        Object.assign(match, { selected: undefined, candidates, status: candidates.length ? 'review' : 'missing' });
+      }
       const result = getImport(draft.id);
       const current = result.rows.find(item => item.id === number)!;
-      if (current.status === 'pending') Object.assign(current, classify(row, tracks));
+      if (current.status === 'pending') Object.assign(current, match, { title, artist, fromVideo: Boolean(needsMetadata) });
       store.put('import:' + draft.id, result);
       return current;
     } finally {
@@ -241,6 +252,7 @@ export function createApp({ store, clientId, origin, service, assets }: {
     if (action === 'skip' || action === 'reset') {
       row.status = action === 'skip' ? 'skipped' : 'pending';
       delete row.selected;
+      if (action === 'reset' && row.videoId && row.fromVideo) { row.title = ''; row.artist = ''; }
     }
     store.put('import:' + key, draft);
     return row;
@@ -251,7 +263,7 @@ export function createApp({ store, clientId, origin, service, assets }: {
     const chosen = new Set(input.indices);
     const rows = draft.rows.filter(row => chosen.has(row.id));
     const outcomes = rows.filter(row => !row.selected).map(row => ({
-      label: `${row.title} — ${row.artist}`, result: row.status === 'skipped' ? 'Skipped' : row.status === 'missing' ? 'Not found' : 'Unresolved',
+      label: [row.title || row.videoId, row.artist].filter(Boolean).join(' — '), result: row.status === 'skipped' ? 'Skipped' : row.status === 'missing' ? 'Not found' : 'Unresolved',
     }));
     return operations.copy('transfer', rows.flatMap(row => row.selected ? [row.selected] : []), input.destination, outcomes);
   });

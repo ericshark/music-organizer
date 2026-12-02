@@ -22,7 +22,7 @@ const routes = [
   { path: '/transfer', label: 'Transfer', Icon: Upload },
   { path: '/history', label: 'History', Icon: History },
 ];
-const operationNames = { cleanup: 'Playlist cleanup', copy: 'Liked Songs copy', transfer: 'YouTube Music transfer', unlike: 'Unlike tracks' };
+const operationNames = { cleanup: 'Playlist cleanup', move: 'Playlist move', copy: 'Liked Songs copy', transfer: 'YouTube Music transfer', unlike: 'Unlike tracks' };
 const operationStatus = { preview: 'Preview', running: 'In progress', paused: 'Paused', conflict: 'Needs attention', complete: 'Complete' };
 
 function App() {
@@ -82,7 +82,9 @@ function App() {
         if (result.status === 'running') timer = setTimeout(poll, 350);
         else {
           void refreshLibrary();
-          if (result.kind === 'cleanup' && result.status === 'complete') window.dispatchEvent(new Event('spotify-cleanup-complete'));
+          if (result.reviewId && result.status === 'complete') {
+            window.dispatchEvent(new CustomEvent('spotify-review-complete', { detail: result.reviewId }));
+          }
         }
       } catch (error) {
         if (!stopped) {
@@ -211,13 +213,14 @@ function App() {
       </>}
     </Dialog>}
     {operation && <Dialog title={operation.status === 'preview' ? 'Preview ' + operationNames[operation.kind].toLowerCase() : operationNames[operation.kind]} onClose={() => setOperation(undefined)}>
-      <p><strong>{operation.target}</strong> · {operationStatus[operation.status]}</p>
+      <p><strong>{operation.sourceName ? operation.sourceName + ' → ' : ''}{operation.target}</strong> · {operationStatus[operation.status]}</p>
       {operation.kind === 'cleanup' && operation.status === 'preview' && <p className="muted">A private backup must be verified before removals begin.</p>}
+      {operation.kind === 'move' && operation.status === 'preview' && <p className="muted">The source is backed up first. The app removes tracks from the source only after verifying the destination.</p>}
       <ErrorNote error={operation.error || action.error} />
       {progress && <p role="status">{operation.done} changes verified. You can check progress in History.</p>}
       {operation.status === 'preview' && <>
         {operation.reviewCounts && <p className="muted">{operation.reviewCounts.keep} keep · {operation.reviewCounts.remove} marked remove · {operation.reviewCounts.skip} skipped · {operation.reviewCounts.unreviewed} unreviewed</p>}
-        <p>{operation.requested.length} {operation.requested.length === 1 ? 'track' : 'tracks'} to {operation.kind === 'cleanup' || operation.kind === 'unlike' ? 'remove' : 'add'}</p>
+        <p>{operation.requested.length} {operation.requested.length === 1 ? 'track' : 'tracks'} to {operation.kind === 'cleanup' || operation.kind === 'unlike' ? 'remove' : operation.kind === 'move' ? 'move' : 'add'}</p>
         <ul className="result-list compact">{operation.requested.map((label, index) => <li key={index}>{label}</li>)}</ul>
       </>}
       {operation.status === 'complete' && <p role="status">{operation.done} {operation.done === 1 ? 'change' : 'changes'} verified in Spotify.</p>}
@@ -228,7 +231,7 @@ function App() {
         {operation.status === 'preview' && <button className={operation.kind === 'cleanup' || operation.kind === 'unlike' ? 'danger' : 'primary'}
           disabled={action.busy || !operation.requested.length} onClick={() => void action.run(async () =>
             setOperation(await api(`/operations/${operation.id}/confirm`, 'POST')))}>
-          {operation.kind === 'cleanup' ? 'Confirm removals' : operation.kind === 'unlike' ? 'Confirm unlike' : operation.kind === 'copy' ? 'Confirm copy' : 'Confirm transfer'}</button>}
+          {operation.kind === 'cleanup' ? 'Confirm removals' : operation.kind === 'unlike' ? 'Confirm unlike' : operation.kind === 'copy' ? 'Confirm copy' : operation.kind === 'move' ? 'Confirm move' : 'Confirm transfer'}</button>}
         {operation.status === 'paused' && connected && <button className="primary" disabled={action.busy} onClick={() => void action.run(async () =>
           setOperation(await api(`/operations/${operation.id}/retry`, 'POST')))}>Retry pending work</button>}
         {!connected && status?.configured && operation.status !== 'complete' && <a className="primary" href="/auth/spotify">Reconnect Spotify</a>}

@@ -33,23 +33,27 @@ export type SourceTrack = {
   id: number;
   title: string;
   artist: string;
+  videoId?: string;
   album?: string;
   duration?: number;
 };
 export type ImportRow = SourceTrack & {
+  fromVideo?: boolean;
   status: 'pending' | 'matched' | 'review' | 'missing' | 'skipped';
   candidates: Track[];
   selected?: Track;
 };
 export type ImportDraft = { id: string; rows: ImportRow[]; errors: string[]; selection: number[] };
 export type Outcome = { label: string; result: string };
-export type OperationKind = 'cleanup' | 'copy' | 'transfer' | 'unlike';
+export type OperationKind = 'cleanup' | 'move' | 'copy' | 'transfer' | 'unlike';
 export type Operation = {
   id: string;
   kind: OperationKind;
   status: 'preview' | 'running' | 'paused' | 'conflict' | 'complete';
   target: string;
   targetUrl?: string;
+  sourceName?: string;
+  reviewId?: string;
   backupUrl?: string;
   requested: string[];
   reviewCounts?: { keep: number; remove: number; skip: number; unreviewed: number };
