@@ -223,3 +223,20 @@ test('review rejects an unowned source even when the playlist can be read', asyn
   assert.equal(response.statusCode, 403);
   assert.match(response.body, /playlist you own/);
 });
+
+test('unliking selected Liked Songs backs them up to a private playlist first', async t => {
+  const { app, api, service, result } = fixture();
+  t.after(() => app.close());
+  const liked = await api<{ read: string }>('/liked');
+  const preview = await api<Operation>('/liked/unlike-preview', 'POST', { read: liked.read, indices: [0, 1] });
+  assert.deepEqual(preview.requested, ['Track 1 — Test Artist', 'Track 2 — Test Artist']);
+  assert.equal(service.saved.size, 50);
+  await api('/operations/' + preview.id + '/confirm', 'POST');
+  const done = await result(preview.id);
+  assert.equal(done.status, 'complete');
+  assert.ok(done.backupUrl);
+  const backup = [...service.records.values()].find(record => record.playlist.name.startsWith('Liked Songs · backup'))!;
+  assert.deepEqual(backup.tracks.map(track => track.uri), ['spotify:track:T1', 'spotify:track:T2']);
+  assert.equal(service.saved.size, 48);
+  assert.ok(service.events.indexOf('create:' + backup.playlist.id) < service.events.indexOf('unlike'));
+});

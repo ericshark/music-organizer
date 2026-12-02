@@ -16,6 +16,8 @@ export type Job = Operation & {
   moveSource?: PlaylistRecord;
   moveRemovals?: Planned[];
   review?: { id: string; version: number };
+  // Set for an unlike started from Liked Songs: back up the selection, then unlike it.
+  direct?: boolean;
   source?: string[];
   todo: Planned[];
   added: Planned[];
@@ -177,6 +179,27 @@ export class Operations {
       job.todo.push({ uri, label: name });
       job.requested.push(name);
     }
+    this.save(job);
+    return this.public(job);
+  }
+
+  async unlikeLiked(tracks: Track[]) {
+    const job = this.draft('unlike', 'Liked Songs');
+    job.direct = true;
+    const seen = new Set<string>();
+    for (const track of tracks) {
+      const uri = uriOf(track);
+      const name = label(track);
+      if (!uri || !spotifyUri.test(uri)) {
+        job.outcomes.push({ label: name, result: 'Spotify cannot change this item · left in place' });
+        continue;
+      }
+      if (seen.has(uri)) continue;
+      seen.add(uri);
+      job.todo.push({ uri, label: name });
+    }
+    job.source = job.todo.map(item => item.uri);
+    job.requested = job.todo.map(item => item.label);
     this.save(job);
     return this.public(job);
   }
@@ -371,6 +394,14 @@ export class Operations {
       }
       const review = this.store.get<Review>('review:' + job.review!.id);
       if (review && review.version === job.review!.version) this.store.put('review:' + review.id, { ...review, closed: true });
+    } else if (job.kind === 'unlike' && job.direct && job.source) {
+      await this.backupSource(job, job.source, 'Liked Songs');
+      while (job.todo.length) {
+        const batch = job.todo.slice(0, 40);
+        const uris = batch.map(item => item.uri);
+        await this.send(job, { kind: 'unlike', batch }, () => this.spotify.unlike(uris));
+        await this.reconcile(job);
+      }
     } else if (job.kind === 'unlike' && job.destination && 'id' in job.destination) {
       while (job.todo.length) {
         const state = await this.spotify.state(job.destination.id);

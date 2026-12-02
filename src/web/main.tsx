@@ -1,11 +1,10 @@
 import { useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { ArrowRight, ArrowUpRight, AudioLines, LogOut } from 'lucide-react';
+import { ArrowUpRight, AudioLines, LogOut } from 'lucide-react';
 import type { Operation, Playlist } from '../model.ts';
-import { OrganizePage } from './organize.tsx';
-import { ReviewPage } from './review.tsx';
+import { LibraryPage } from './library.tsx';
 import { TransferPage } from './transfer.tsx';
-import { api, Artwork, Dialog, ErrorNote, PageTitle, SpotifyLink, useAction } from './ui.tsx';
+import { api, Dialog, ErrorNote, PageTitle, SpotifyLink, useAction } from './ui.tsx';
 import './style.css';
 
 type Status = { configured: boolean; connected: boolean; canPlay: boolean; canUnlike: boolean; account?: string };
@@ -16,26 +15,20 @@ type LibraryHistory = {
 };
 
 const routes = [
-  { path: '/', label: 'Overview' },
-  { path: '/review', label: 'Review' },
-  { path: '/organize', label: 'Organize' },
+  { path: '/review', label: 'Library' },
   { path: '/transfer', label: 'Transfer' },
   { path: '/history', label: 'History' },
 ];
-const tasks = [
-  { path: '/review', label: 'Review playlists', description: 'Listen through a playlist and keep, remove, or move tracks.' },
-  { path: '/organize', label: 'Organize Liked Songs', description: 'Copy selected Liked Songs into a playlist.' },
-  { path: '/transfer', label: 'Transfer from YouTube Music', description: 'Match a Google Takeout track list to Spotify.' },
-];
+// The library is the home screen; older links to the overview and Organize land there.
+const normalize = (path: string) => path === '/' || path === '/organize' ? '/review' : path;
 const operationNames = { cleanup: 'Playlist cleanup', move: 'Playlist move', copy: 'Liked Songs copy', transfer: 'YouTube Music transfer', unlike: 'Unlike tracks' };
 const operationStatus = { preview: 'Preview', running: 'In progress', paused: 'Paused', conflict: 'Needs attention', complete: 'Complete' };
 
 function App() {
-  const [route, setRoute] = useState(location.pathname);
+  const [route, setRoute] = useState(normalize(location.pathname));
   const [initial, setInitial] = useState(new URLSearchParams(location.search));
   const [status, setStatus] = useState<Status>();
   const [playlists, setPlaylists] = useState<Playlist[]>([]);
-  const [liked, setLiked] = useState<number>();
   const [history, setHistory] = useState<LibraryHistory>({ reviews: [], imports: [], operations: [] });
   const [operation, setOperation] = useState<Operation>();
   const [settings, setSettings] = useState(false);
@@ -47,12 +40,9 @@ function App() {
     catch (error) { setLoadError(String(error)); }
   }
   async function refreshLibrary() {
-    const results = await Promise.allSettled([
-      api<Playlist[]>('/playlists'), api<{ count: number }>('/liked/count'), api<LibraryHistory>('/history'),
-    ]);
+    const results = await Promise.allSettled([api<Playlist[]>('/playlists'), api<LibraryHistory>('/history')]);
     if (results[0].status === 'fulfilled') setPlaylists(results[0].value);
-    if (results[1].status === 'fulfilled') setLiked(results[1].value.count);
-    if (results[2].status === 'fulfilled') setHistory(results[2].value);
+    if (results[1].status === 'fulfilled') setHistory(results[1].value);
     const failed = results.find(result => result.status === 'rejected');
     setLoadError(failed?.reason instanceof Error ? failed.reason.message : '');
   }
@@ -60,7 +50,8 @@ function App() {
   useEffect(() => {
     void refreshStatus();
     const onExpired = () => void refreshStatus();
-    const onBack = () => { setRoute(location.pathname); setInitial(new URLSearchParams(location.search)); };
+    if (location.pathname === '/' || location.pathname === '/organize') window.history.replaceState(null, '', '/review' + (location.pathname === '/organize' ? '?liked=1' : location.search));
+    const onBack = () => { setRoute(normalize(location.pathname)); setInitial(new URLSearchParams(location.search)); };
     window.addEventListener('spotify-expired', onExpired);
     window.addEventListener('popstate', onBack);
     return () => {
@@ -87,8 +78,8 @@ function App() {
         if (result.status === 'running') timer = setTimeout(poll, 350);
         else {
           void refreshLibrary();
-          if (result.reviewId && result.status === 'complete') {
-            window.dispatchEvent(new CustomEvent('spotify-review-complete', { detail: result.reviewId }));
+          if (result.status === 'complete') {
+            window.dispatchEvent(new CustomEvent('spotify-operation-complete', { detail: { reviewId: result.reviewId, kind: result.kind } }));
           }
         }
       } catch (error) {
@@ -102,23 +93,25 @@ function App() {
     return () => { stopped = true; clearTimeout(timer); };
   }, [runningId]);
 
+  function go(path: string) {
+    const url = new URL(path, location.origin);
+    window.history.pushState(null, '', url.pathname + url.search);
+    setRoute(normalize(url.pathname));
+    setInitial(url.searchParams);
+    window.scrollTo(0, 0);
+  }
   function navigate(event: React.MouseEvent<HTMLAnchorElement>) {
     if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
     event.preventDefault();
-    const url = new URL(event.currentTarget.href);
-    window.history.pushState(null, '', url.pathname + url.search);
-    setRoute(url.pathname);
-    setInitial(url.searchParams);
-    window.scrollTo(0, 0);
+    go(event.currentTarget.href);
   }
 
   const progress = operation?.status === 'running';
   const authError = initial.get('auth');
-  const ownedPlaylists = playlists.filter(playlist => playlist.access === 'owned');
   return <div className="shell">
     <header className="topbar">
       <div className="topbar-inner">
-        <a className="brand" href="/" onClick={navigate}><AudioLines size={18} aria-hidden="true" /> Music Organizer</a>
+        <a className="brand" href="/review" onClick={navigate}><AudioLines size={18} aria-hidden="true" /> Music Organizer</a>
         <nav aria-label="Main navigation">{routes.map(({ path, label }) =>
           <a key={path} href={path} onClick={navigate} aria-current={route === path ? 'page' : undefined}>{label}</a>)}</nav>
         <button className="connection" onClick={() => setSettings(true)}>
@@ -131,41 +124,8 @@ function App() {
       {authError && <ErrorNote error={authError === 'account' ? 'Connect the same Spotify account to resume, or disconnect the saved account first.' : 'Spotify connection was not completed. Try connecting again.'} />}
       <ErrorNote error={loadError} />
       {loadError && connected && <button className="secondary recovery" onClick={() => void refreshLibrary()}>Refresh Spotify data</button>}
-      {route === '/' ? <>
-        <header className="home-head">
-          <h1>Make room for what you play.</h1>
-          <p>{connected ? `${ownedPlaylists.length} ${ownedPlaylists.length === 1 ? 'playlist' : 'playlists'} · ${liked ?? '—'} liked songs`
-            : 'Review playlists, organize Liked Songs, and bring tracks over from YouTube Music.'}</p>
-          {connected ? <a className="primary" href="/review" onClick={navigate}>Review a playlist <ArrowRight size={16} /></a>
-            : <button className="primary" onClick={() => setSettings(true)}>Connect Spotify <ArrowRight size={16} /></button>}
-        </header>
-        <nav aria-label="Quick actions" className="task-list">
-          {tasks.map(({ path, label, description }) =>
-            <a key={path} href={path} onClick={navigate}><strong>{label}</strong><span>{description}</span><ArrowRight aria-hidden="true" size={16} /></a>)}
-        </nav>
-        {connected && <div className="home-columns">
-          <section className="panel">
-            <div className="section-head"><h2>Your playlists</h2><a className="text-link" href="/review" onClick={navigate}>See all</a></div>
-            {ownedPlaylists.length ? ownedPlaylists.slice(0, 6).map(playlist => <a className="library-row" key={playlist.id}
-              href={'/review?playlist=' + playlist.id} onClick={navigate}>
-              <Artwork src={playlist.artwork} /><div className="grow"><strong>{playlist.name}</strong><small>{playlist.total === undefined ? 'Spotify playlist' : `${playlist.total} ${playlist.total === 1 ? 'track' : 'tracks'}`}</small></div>
-            </a>) : <p className="empty">Your Spotify playlists will appear here.</p>}
-          </section>
-          <section className="panel">
-            <div className="section-head"><h2>Pick up where you left off</h2><a className="text-link" href="/history" onClick={navigate}>History</a></div>
-            {history.reviews.filter(review => !review.closed).slice(0, 3).map(review => <div className="library-row" key={review.id}>
-              <div className="grow"><strong>{review.playlist.name}</strong><small>{review.reviewed} of {review.total} reviewed</small></div>
-              <a className="secondary small" href={'/review?draft=' + review.id} onClick={navigate}>Resume</a>
-            </div>)}
-            {history.operations.slice(0, 3).map(item => <div className="library-row" key={item.id}>
-              <div className="grow"><strong>{item.target}</strong><small>{operationNames[item.kind]} · {operationStatus[item.status]}</small></div>
-              <button className="secondary small" onClick={() => setOperation(item)}>View</button>
-            </div>)}
-            {!history.reviews.some(review => !review.closed) && !history.operations.length && <p className="empty">Your reviews and transfers will appear here.</p>}
-          </section>
-        </div>}
-      </> : route === '/history' ? <>
-        <PageTitle title="History & recovery">Find saved reviews, transfers, and backup playlists.</PageTitle>
+      {route === '/history' ? <>
+        <PageTitle title="History">Find saved reviews, transfers, and backup playlists.</PageTitle>
         {history.operations.length === 0 && history.reviews.length === 0 && history.imports.length === 0 && <p className="notice">Your activity will appear here after your first review or transfer.</p>}
         {history.operations.length > 0 && <section className="panel"><div className="section-head"><h2>Spotify operations</h2></div>
           {history.operations.map(item => <div className="library-row" key={item.id}>
@@ -175,8 +135,8 @@ function App() {
           </div>)}</section>}
         {history.reviews.length > 0 && <section className="panel"><div className="section-head"><h2>Playlist reviews</h2></div>
           {history.reviews.map(item => <div className="library-row" key={item.id}><div className="grow"><strong>{item.playlist.name}</strong>
-            <small>{item.closed ? 'Cleanup complete' : `${item.reviewed} of ${item.total} reviewed`}</small></div>
-            {connected && <a className="secondary" href={'/review?draft=' + item.id} onClick={navigate}>{item.closed ? 'View review' : 'Resume review'}</a>}
+            <small>{item.total} {item.total === 1 ? 'song' : 'songs'}{item.closed ? ' · Changes applied' : ''}</small></div>
+            {connected && <a className="secondary" href={'/review?draft=' + item.id} onClick={navigate}>Open playlist</a>}
           </div>)}</section>}
         {history.imports.length > 0 && <section className="panel"><div className="section-head"><h2>Imported track lists</h2></div>
           {history.imports.map(item => <div className="library-row" key={item.id}><div className="grow"><strong>YouTube Music import</strong><small>{item.count} tracks</small></div>
@@ -185,9 +145,9 @@ function App() {
       </> : !connected ? <section className="import-panel">
         <h1>{status ? 'Connect Spotify to continue' : 'Checking Spotify connection…'}</h1>
         {status && <button className="primary" onClick={() => setSettings(true)}>Connect Spotify</button>}
-      </section> : route === '/review' ? <ReviewPage key={route + initial.toString()} playlists={playlists} initial={initial} canPlay={status.canPlay} onPreview={setOperation} modal={Boolean(operation || settings)} />
-        : route === '/organize' ? <OrganizePage playlists={playlists} onPreview={setOperation} />
-          : <TransferPage key={route + initial.toString()} playlists={playlists} initial={initial} onPreview={setOperation} />}
+      </section> : route === '/review' ? <LibraryPage key={route + initial.toString()} playlists={playlists} initial={initial} canPlay={status.canPlay}
+        canUnlike={status.canUnlike} onPreview={setOperation} go={go} />
+        : <TransferPage key={route + initial.toString()} playlists={playlists} initial={initial} onPreview={setOperation} />}
     </main>
     {settings && <Dialog title="Spotify connection" onClose={() => setSettings(false)}>
       <ErrorNote error={action.error} />
@@ -196,7 +156,7 @@ function App() {
         <p className="muted">Disconnecting deletes local reviews, imports, and operation history. Playlists and backups in Spotify stay available.</p>
         <div className="actions"><button className="danger" disabled={action.busy} onClick={() => void action.run(async () => {
           await api('/disconnect', 'POST');
-          setPlaylists([]); setLiked(undefined); setHistory({ reviews: [], imports: [], operations: [] });
+          setPlaylists([]); setHistory({ reviews: [], imports: [], operations: [] });
           await refreshStatus(); setSettings(false);
         })}><LogOut size={16} /> Disconnect and delete local data</button></div>
       </> : <>
@@ -205,7 +165,7 @@ function App() {
           : <p className="notice">Set <code>SPOTIFY_CLIENT_ID</code> in <code>.env</code> and restart the app. See the setup instructions in the README.</p>}
         {status?.account && <button className="secondary" onClick={() => void action.run(async () => {
           await api('/disconnect', 'POST');
-          setPlaylists([]); setLiked(undefined); setHistory({ reviews: [], imports: [], operations: [] });
+          setPlaylists([]); setHistory({ reviews: [], imports: [], operations: [] });
           await refreshStatus(); setSettings(false);
         })}>Delete saved account and local data</button>}
       </>}
@@ -213,11 +173,11 @@ function App() {
     {operation && <Dialog title={operation.status === 'preview' ? 'Preview ' + operationNames[operation.kind].toLowerCase() : operationNames[operation.kind]} onClose={() => setOperation(undefined)}>
       <p><strong>{operation.sourceName ? operation.sourceName + ' → ' : ''}{operation.target}</strong> · {operationStatus[operation.status]}</p>
       {operation.kind === 'cleanup' && operation.status === 'preview' && <p className="muted">A private backup must be verified before removals begin.</p>}
+      {operation.kind === 'unlike' && operation.status === 'preview' && <p className="muted">These songs are saved in a backup or destination playlist before they are unliked.</p>}
       {operation.kind === 'move' && operation.status === 'preview' && <p className="muted">The source is backed up first. The app removes tracks from the source only after verifying the destination.</p>}
       <ErrorNote error={operation.error || action.error} />
       {progress && <p role="status">{operation.done} changes verified. You can check progress in History.</p>}
       {operation.status === 'preview' && <>
-        {operation.reviewCounts && <p className="muted">{operation.reviewCounts.keep} keep · {operation.reviewCounts.remove} marked remove · {operation.reviewCounts.skip} skipped · {operation.reviewCounts.unreviewed} unreviewed</p>}
         <p>{operation.requested.length} {operation.requested.length === 1 ? 'track' : 'tracks'} to {operation.kind === 'cleanup' || operation.kind === 'unlike' ? 'remove' : operation.kind === 'move' ? 'move' : 'add'}</p>
         <ul className="result-list compact">{operation.requested.map((label, index) => <li key={index}>{label}</li>)}</ul>
       </>}
@@ -235,8 +195,8 @@ function App() {
         {!connected && status?.configured && operation.status !== 'complete' && <a className="primary" href="/auth/spotify">Reconnect Spotify</a>}
         {operation.kind === 'copy' && operation.done > 0 && !progress && connected && (status.canUnlike
           ? <button className="secondary" disabled={action.busy} onClick={() => void action.run(async () =>
-            setOperation(await api(`/operations/${operation.id}/unlike-preview`, 'POST')))}>Preview unlike</button>
-          : <a className="secondary" href="/auth/spotify?unlike=1">Grant permission to unlike copied tracks</a>)}
+            setOperation(await api(`/operations/${operation.id}/unlike-preview`, 'POST')))}>Unlike these songs</button>
+          : <a className="secondary" href="/auth/spotify?unlike=1&liked=1">Allow unliking to finish the move</a>)}
       </div>
     </Dialog>}
   </div>;

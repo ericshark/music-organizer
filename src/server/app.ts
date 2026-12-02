@@ -21,7 +21,7 @@ export function createApp({ store, clientId, origin, service, assets }: {
   const spotify = new Spotify(store, clientId, origin + '/auth/spotify/callback');
   const music = service ?? spotify;
   const operations = new Operations(store, music);
-  const attempts = new Map<string, { verifier: string; expires: number; write: boolean; playback: boolean; review?: string }>();
+  const attempts = new Map<string, { verifier: string; expires: number; write: boolean; playback: boolean; review?: string; liked?: boolean }>();
   const matching = new Set<string>();
   let likedCache: Awaited<ReturnType<MusicService['liked']>> = [];
   let likedRead = '';
@@ -48,15 +48,15 @@ export function createApp({ store, clientId, origin, service, assets }: {
 
   app.get('/auth/spotify', async (request, reply) => {
     if (!clientId) throw new Failure('Set SPOTIFY_CLIENT_ID in .env, then restart the app.');
-    const { unlike, playback: enablePlayback, review } = z.object({
-      unlike: z.literal('1').optional(), playback: z.literal('1').optional(), review: z.uuid().optional(),
+    const { unlike, playback: enablePlayback, review, liked } = z.object({
+      unlike: z.literal('1').optional(), playback: z.literal('1').optional(), review: z.uuid().optional(), liked: z.literal('1').optional(),
     }).parse(request.query);
     const write = unlike === '1';
     const playback = enablePlayback === '1';
     for (const [key, attempt] of attempts) if (attempt.expires < Date.now()) attempts.delete(key);
     const state = randomBytes(32).toString('base64url');
     const verifier = randomBytes(48).toString('base64url');
-    attempts.set(state, { verifier, expires: Date.now() + 10 * 60_000, write, playback, review });
+    attempts.set(state, { verifier, expires: Date.now() + 10 * 60_000, write, playback, review, liked: liked === '1' });
     const scope = ['playlist-read-private', 'playlist-read-collaborative', 'playlist-modify-public', 'playlist-modify-private', 'user-library-read'];
     if (write || store.get<Token>('token')?.scope.split(' ').includes('user-library-modify')) scope.push('user-library-modify');
     if (playback || hasPlayback(store.get<Token>('token'))) scope.push(...playbackScopes);
@@ -74,8 +74,9 @@ export function createApp({ store, clientId, origin, service, assets }: {
     const attempt = query.state && cookie === query.state ? attempts.get(query.state) : undefined;
     reply.header('Set-Cookie', 'spotify_state=; HttpOnly; SameSite=Lax; Path=/auth/spotify/callback; Max-Age=0');
     inFlight.add(request.id);
-    const back = new URL(attempt?.playback ? '/review' : attempt?.write ? '/history' : '/', origin);
-    if (attempt?.playback && attempt.review) back.searchParams.set('draft', attempt.review);
+    const back = new URL(attempt?.playback || attempt?.liked ? '/review' : attempt?.write ? '/history' : '/', origin);
+    if (attempt?.liked) back.searchParams.set('liked', '1');
+    else if (attempt?.playback && attempt.review) back.searchParams.set('draft', attempt.review);
     const redirect = (error?: string) => {
       if (error) back.searchParams.set('auth', error);
       return reply.redirect(back.pathname + back.search);
@@ -194,6 +195,11 @@ export function createApp({ store, clientId, origin, service, assets }: {
     return operations.cleanup(draft, input.indices, input.destination);
   });
 
+  app.post('/api/liked/unlike-preview', request => {
+    const input = z.object({ read: z.string(), indices: selection }).parse(request.body);
+    if (!likedRead || input.read !== likedRead) throw new Failure('Reload Liked Songs and reselect the tracks.', 409);
+    return operations.unlikeLiked([...new Set(input.indices)].map(index => likedCache[index]).filter(Boolean));
+  });
   app.post('/api/copy/preview', request => {
     const input = z.object({ read: z.string(), indices: selection, destination }).parse(request.body);
     if (!likedRead || input.read !== likedRead) throw new Failure('Reload Liked Songs and reselect the tracks.', 409);

@@ -28,11 +28,10 @@ Long sessions scanning track tables, often with music playing. Light or dark dep
 
 - Destructive actions always go through a preview dialog, then a confirmation.
 - Track tables can hold hundreds of rows.
-- Keyboard review: K, R, S, U, and arrow keys.
 
 ## Brand Commitments
 
-Clean, simple, minimal. Monochrome ink accent. Follows the system light/dark setting.
+Clean and simple. The app opens straight to the library; Liked Songs and playlists share one three-column workspace. Soft light panels with a blue accent, or a dark music-app look with a green accent, following the system setting.
 
 ## Product Principles
 
