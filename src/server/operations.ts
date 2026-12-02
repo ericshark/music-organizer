@@ -84,7 +84,7 @@ export class Operations {
       .filter(index => review.decisions[Number(index)] === 'remove').map(Number)), job);
     job.todo = [...new Map(eligible.map(({ uri, track }) => [uri, { uri, label: label(track) }])).values()];
     job.requested = eligible.map(({ index, track }) => `${index + 1}. ${label(track)}`);
-    this.checkBackup(review, job.todo.length);
+    this.noteBackupGaps(review, job);
     this.save(job);
     return this.public(job);
   }
@@ -105,13 +105,22 @@ export class Operations {
     }
     return review.source.tracks.flatMap((track, index) => {
       const uri = uriOf(track) ?? '';
-      return selected.has(index) && groups.has(uri) ? [{ track, uri, index }] : [];
+      if (!selected.has(index) || !groups.has(uri)) return [];
+      if (!spotifyUri.test(uri)) {
+        job.outcomes.push({ label: label(track), result: 'Spotify cannot change this item · left in place' });
+        return [];
+      }
+      return [{ track, uri, index }];
     });
   }
 
-  private checkBackup(review: Review, changes: number) {
-    const blocked = review.source.tracks.find(track => !track.available || !spotifyUri.test(uriOf(track) ?? ''));
-    if (changes && blocked) throw new Failure(`A complete Spotify backup is unavailable. Check “${blocked.title}” in the source playlist.`, 409);
+  // Restricted or greyed-out tracks still have Spotify IDs and are backed up.
+  // Only items without one (deleted items, local files) cannot be copied, and they are never removed.
+  private noteBackupGaps(review: Review, job: Job) {
+    const gaps = review.source.tracks.filter(track => !spotifyUri.test(uriOf(track) ?? '')).length;
+    if (gaps && job.todo.length) {
+      job.outcomes.push({ label: `${gaps} ${gaps === 1 ? 'item' : 'items'} without a Spotify ID`, result: 'Not copied to the backup · stays in the playlist' });
+    }
   }
 
   private async move(review: Review, indices: number[], destination: Destination, live: Awaited<ReturnType<MusicService['metadata']>>) {
@@ -135,10 +144,10 @@ export class Operations {
       job.outcomes.push({ label: label(track), result: 'Already in destination · left in source' });
       return false;
     });
-    this.checkBackup(review, eligible.length);
     job.todo = eligible.map(({ uri, track }) => ({ uri, label: label(track) }));
     job.moveRemovals = [...new Map(job.todo.map(item => [item.uri, item])).values()];
     job.requested = job.todo.map(item => item.label);
+    this.noteBackupGaps(review, job);
     this.save(job);
     return this.public(job);
   }
@@ -347,7 +356,7 @@ export class Operations {
       const source = job.moveSource ?? job.current!;
       await this.checked(source);
       if (job.kind === 'move' && job.current) await this.checked(job.current);
-      await this.backupSource(job, job.source, source.playlist.name);
+      await this.backupSource(job, job.source.filter(uri => spotifyUri.test(uri)), source.playlist.name);
       if (job.kind === 'move') {
         if (!job.current && job.destination && 'name' in job.destination) await this.create(job, job.destination.name);
         while (job.todo.length) {

@@ -81,16 +81,23 @@ test('a failed backup and then a stale source leave the playlist unchanged', asy
   assert.ok(!service.events.includes('remove:source'));
 });
 
-test('unbackupable source entries block cleanup before Spotify receives a write', async t => {
-  const { app, api, send, service } = fixture();
+test('restricted tracks are backed up and items without a Spotify ID never block or get removed', async t => {
+  const { app, api, service, result } = fixture(new FakeSpotify(3));
   t.after(() => app.close());
-  service.record('source').tracks.push({ ...fakeTrack(500), title: 'Local file', uri: 'spotify:local:artist:album:title:100', available: false });
+  service.record('source').tracks.push(
+    { ...fakeTrack(400), title: 'Restricted track', available: false },
+    { ...fakeTrack(500), title: 'Local file', uri: 'spotify:local:artist:album:title:100', available: false },
+  );
   const review = await api<Review>('/reviews', 'POST', { playlist: 'source' });
-  await api('/reviews/' + review.id, 'PATCH', { version: 0, decision: 'remove', indices: [0] });
-  const response = await send('/reviews/' + review.id + '/preview', 'POST');
-  assert.equal(response.statusCode, 409);
-  assert.match(response.body, /Local file/);
-  assert.deepEqual(service.events, []);
+  const preview = await api<Operation>('/reviews/' + review.id + '/preview', 'POST', { indices: [0, 4] });
+  assert.deepEqual(preview.requested, ['1. Track 1 — Test Artist']);
+  assert.ok(preview.outcomes.some(item => item.label.startsWith('Local file') && /left in place/.test(item.result)));
+  assert.ok(preview.outcomes.some(item => /Not copied to the backup/.test(item.result)));
+  await api('/operations/' + preview.id + '/confirm', 'POST');
+  assert.equal((await result(preview.id)).status, 'complete');
+  const backup = [...service.records.values()].find(record => record.playlist.name.includes('backup'))!;
+  assert.deepEqual(backup.tracks.map(track => track.uri), ['spotify:track:T1', 'spotify:track:T2', 'spotify:track:T3', 'spotify:track:T400']);
+  assert.deepEqual(service.record('source').tracks.map(track => track.title), ['Track 2', 'Track 3', 'Restricted track', 'Local file']);
 });
 
 test('50 liked songs deduplicate, reconcile a lost write response, and unlike only verified additions', async t => {
