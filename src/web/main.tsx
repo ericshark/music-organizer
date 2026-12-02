@@ -142,7 +142,7 @@ function App() {
           {history.imports.map(item => <div className="library-row" key={item.id}><div className="grow"><strong>YouTube Music import</strong><small>{item.count} tracks</small></div>
             {connected && <a className="secondary" href={'/transfer?draft=' + item.id} onClick={navigate}>Open import</a>}
           </div>)}</section>}
-      </> : !connected ? <section className="import-panel">
+      </> : !connected ? <section className="panel import-panel">
         <h1>{status ? 'Connect Spotify to continue' : 'Checking Spotify connection…'}</h1>
         {status && <button className="primary" onClick={() => setSettings(true)}>Connect Spotify</button>}
       </section> : route === '/review' ? <LibraryPage key={route + initial.toString()} playlists={playlists} initial={initial} canPlay={status.canPlay}

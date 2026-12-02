@@ -22,7 +22,7 @@ A careful, local utility. It is not a music player and not a Spotify clone; play
 
 ## Operating Context
 
-Long sessions scanning track tables, often with music playing. Light or dark depends on the user's system.
+Long sessions scanning track tables, often with music playing.
 
 ## Capabilities and Constraints
 
@@ -31,7 +31,7 @@ Long sessions scanning track tables, often with music playing. Light or dark dep
 
 ## Brand Commitments
 
-Clean and simple. The app opens straight to the library; Liked Songs and playlists share one three-column workspace. Soft light panels with a blue accent, or a dark music-app look with a green accent, following the system setting.
+Clean and simple. The app opens straight to the library; Liked Songs and playlists share one three-column workspace. Light gray only, with white headed panels, clear columns, and a blue accent.
 
 ## Product Principles
 
@@ -40,4 +40,4 @@ Clean and simple. The app opens straight to the library; Liked Songs and playlis
 
 ## Accessibility & Inclusion
 
-WCAG AA contrast in both themes, visible focus, full keyboard use, respects reduced motion.
+WCAG AA contrast, visible focus, full keyboard use, respects reduced motion.

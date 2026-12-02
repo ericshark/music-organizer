@@ -48,8 +48,9 @@ export const spotifyUri = /^spotify:(track|episode):[A-Za-z0-9]+$/;
 export const uriOf = (track: Track) => track.original ?? track.uri;
 export const aliases = (track: Track) => [track.uri, track.original].filter((uri): uri is string => Boolean(uri));
 
-function track(raw?: RawTrack | null, local = false): Track {
+function track(raw?: RawTrack | null, local = false, added?: string | null): Track {
   return {
+    ...(added ? { added } : {}),
     uri: raw?.uri ?? null,
     original: raw?.linked_from?.uri,
     title: raw?.name ?? 'Unavailable item',
@@ -217,16 +218,16 @@ export class Spotify implements MusicService {
   async state(id: string): Promise<PlaylistState> {
     const before = await this.metadata(id);
     if (before.playlist.access === 'followed') throw new Failure('Spotify limits playlist contents to owners and collaborators.', 403);
-    const items = await this.pages<{ item?: RawTrack; track?: RawTrack; is_local?: boolean } | null>(
+    const items = await this.pages<{ item?: RawTrack; track?: RawTrack; is_local?: boolean; added_at?: string | null } | null>(
       `playlists/${encodeURIComponent(id)}/items?limit=50&additional_types=track,episode`,
     );
     const after = await this.metadata(id);
     if (before.snapshot !== after.snapshot) throw new Failure('The playlist changed while loading. Try again.', 409);
-    return { ...after, tracks: items.map(item => track(item?.item ?? item?.track, item?.is_local)) };
+    return { ...after, tracks: items.map(item => track(item?.item ?? item?.track, item?.is_local, item?.added_at)) };
   }
 
   async liked() {
-    return (await this.pages<{ track?: RawTrack }>('me/tracks?limit=50')).map(item => track(item.track));
+    return (await this.pages<{ track?: RawTrack; added_at?: string }>('me/tracks?limit=50')).map(item => track(item.track, false, item.added_at));
   }
 
   async likedCount() {

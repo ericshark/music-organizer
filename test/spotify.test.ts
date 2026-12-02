@@ -21,13 +21,15 @@ test('Spotify adapter reads Development Mode playlist pages and writes URI batch
     }
     const next = 'https://api.spotify.com/v1/playlists/id/items?offset=50';
     return url.searchParams.has('offset') ? Response.json({ items: [{ item: null }], next: null }) :
-      Response.json({ items: [{ item: track }], next });
+      Response.json({ items: [{ item: track, added_at: '2024-05-01T10:00:00Z' }], next });
   });
 
   const state = await spotify.state('id');
   assert.equal(state.playlist.access, 'owned');
   assert.deepEqual(state.tracks.map(item => [item.title, item.available]), [['First', true], ['Unavailable item', false]]);
   assert.equal(state.tracks[0].original, 'spotify:track:ORIGINAL');
+  assert.equal(state.tracks[0].added, '2024-05-01T10:00:00Z');
+  assert.equal(state.tracks[1].added, undefined);
   assert.equal(await spotify.remove('id', ['spotify:track:ORIGINAL'], state.snapshot), 'snapshot2');
 });
 

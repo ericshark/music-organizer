@@ -154,6 +154,8 @@ export function createApp({ store, clientId, origin, service, assets }: {
     const source = await music.state(body.playlist);
     if (source.playlist.access !== 'owned') throw new Failure('Choose a playlist you own to review.', 403);
     const draft: Review = { id: randomUUID(), version: 0, source, decisions: {}, undo: [], cursor: 0, closed: false };
+    // A fresh load replaces older open copies of the same playlist so History lists it once.
+    if (existing && !operations.reviewRunning(existing.id)) store.remove('review:' + existing.id);
     store.put('review:' + draft.id, draft);
     return draft;
   });

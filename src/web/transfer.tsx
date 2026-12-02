@@ -72,7 +72,7 @@ export function TransferPage({ playlists, initial, onPreview }: {
   return <>
     <PageTitle title="Transfer from YouTube Music">Import a track list, check the matches, and add the approved songs to Spotify.</PageTitle>
     {!focused && <ErrorNote error={action.error} />}
-    {!draft ? <section className="import-panel">
+    {!draft ? <section className="panel import-panel">
       <h2>Import a track list</h2>
       <p>Unzip your Google Takeout download and choose the CSV for the playlist or music library. You can also use a CSV with title and artist columns.</p>
       <label>Track list CSV<input type="file" accept=".csv,text/csv" onChange={event => setFile(event.target.files?.[0])} /></label>

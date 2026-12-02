@@ -8,6 +8,8 @@ export type Track = {
   artwork?: string;
   url?: string;
   available: boolean;
+  /** When the song was added to the playlist or liked, as an ISO timestamp. */
+  added?: string;
 };
 export type Playlist = {
   id: string;
