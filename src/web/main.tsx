@@ -190,7 +190,7 @@ function App() {
           disabled={action.busy || !operation.requested.length} onClick={() => void action.run(async () =>
             setOperation(await api(`/operations/${operation.id}/confirm`, 'POST')))}>
           {operation.kind === 'cleanup' ? 'Confirm removals' : operation.kind === 'unlike' ? 'Confirm unlike' : operation.kind === 'copy' ? 'Confirm copy' : operation.kind === 'move' ? 'Confirm move' : 'Confirm transfer'}</button>}
-        {operation.status === 'paused' && connected && <button className="primary" disabled={action.busy} onClick={() => void action.run(async () =>
+        {(operation.status === 'paused' || operation.status === 'conflict') && connected && <button className="primary" disabled={action.busy} onClick={() => void action.run(async () =>
           setOperation(await api(`/operations/${operation.id}/retry`, 'POST')))}>Retry pending work</button>}
         {!connected && status?.configured && operation.status !== 'complete' && <a className="primary" href="/auth/spotify">Reconnect Spotify</a>}
         {operation.kind === 'copy' && operation.done > 0 && !progress && connected && (status.canUnlike

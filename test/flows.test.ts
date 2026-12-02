@@ -9,7 +9,7 @@ import { FakeSpotify, fakeTrack, testStore } from './fake.ts';
 
 const origin = 'http://127.0.0.1:8787';
 function fixture(service = new FakeSpotify(), file = ':memory:') {
-  const app = createApp({ store: testStore(file), clientId: 'fixture', service, origin });
+  const app = createApp({ store: testStore(file), clientId: 'fixture', service, origin, settleDelays: [0, 5, 5] });
   const send = (url: string, method: 'GET' | 'POST' | 'PATCH' = 'GET', payload?: object) =>
     app.inject({ url: '/api' + url, method, headers: { origin, host: '127.0.0.1:8787' }, payload });
   async function api<T>(url: string, method: 'GET' | 'POST' | 'PATCH' = 'GET', payload?: object) {
@@ -75,6 +75,7 @@ test('a failed backup and then a stale source leave the playlist unchanged', asy
   assert.equal((await result(preview.id)).status, 'paused');
   assert.equal(service.record('source').tracks.length, 405);
   service.failBackup = false;
+  service.record('source').tracks.push(fakeTrack(450));
   service.record('source').revision++;
   await api('/operations/' + preview.id + '/retry', 'POST');
   assert.equal((await result(preview.id)).status, 'conflict');
@@ -239,4 +240,41 @@ test('unliking selected Liked Songs backs them up to a private playlist first', 
   assert.deepEqual(backup.tracks.map(track => track.uri), ['spotify:track:T1', 'spotify:track:T2']);
   assert.equal(service.saved.size, 48);
   assert.ok(service.events.indexOf('create:' + backup.playlist.id) < service.events.indexOf('unlike'));
+});
+
+test('removing and moving tolerate Spotify reads that lag behind writes', async t => {
+  const { app, api, service, result } = fixture(new FakeSpotify(250));
+  t.after(() => app.close());
+  service.readLag = 2;
+  const review = await api<Review>('/reviews', 'POST', { playlist: 'source' });
+  const removal = await api<Operation>('/reviews/' + review.id + '/preview', 'POST', { indices: [0, 199] });
+  await api('/operations/' + removal.id + '/confirm', 'POST');
+  assert.equal((await result(removal.id)).status, 'complete');
+  assert.equal(service.record('source').tracks.length, 248);
+
+  const fresh = await api<Review>('/reviews', 'POST', { playlist: 'source', fresh: true });
+  const move = await api<Operation>('/reviews/' + fresh.id + '/preview', 'POST', { indices: [5], destination: { id: 'dest' } });
+  await api('/operations/' + move.id + '/confirm', 'POST');
+  assert.equal((await result(move.id)).status, 'complete');
+  assert.equal(service.record('source').tracks.length, 247);
+  assert.deepEqual(service.record('dest').tracks.map(track => track.title), ['Track 2', 'Track 7']);
+});
+
+test('an operation stopped while Spotify catches up can be retried and finishes', async t => {
+  const { app, api, service, result } = fixture(new FakeSpotify(120));
+  t.after(() => app.close());
+  service.readLag = 10;
+  const review = await api<Review>('/reviews', 'POST', { playlist: 'source' });
+  const removal = await api<Operation>('/reviews/' + review.id + '/preview', 'POST', { indices: [3] });
+  await api('/operations/' + removal.id + '/confirm', 'POST');
+  const stopped = await result(removal.id);
+  assert.equal(stopped.status, 'conflict');
+  assert.match(stopped.error!, /has not confirmed/);
+  assert.equal(service.record('source').tracks.length, 120);
+  service.catchUp();
+  await api('/operations/' + removal.id + '/retry', 'POST');
+  assert.equal((await result(removal.id)).status, 'complete');
+  assert.equal(service.record('source').tracks.length, 119);
+  const backup = [...service.records.values()].find(record => record.playlist.name.includes('backup'))!;
+  assert.equal(backup.tracks.length, 120);
 });

@@ -27,6 +27,9 @@ export class FakeSpotify implements MusicService {
   loseAddResponse = false;
   loseAddResponseFor?: string;
   lostCreateResponse = false;
+  /** Number of reads after each write that still return the old contents, like Spotify's read delay. */
+  readLag = 0;
+  private stale = new Map<string, { left: number; tracks: Track[]; revision: number }>();
   ambiguous = false;
   searchResults?: Track[];
 
@@ -53,11 +56,25 @@ export class FakeSpotify implements MusicService {
 
   async metadata(id: string) {
     const record = this.record(id);
-    return { playlist: record.playlist, snapshot: id + '-' + record.revision };
+    const stale = this.stale.get(id);
+    return { playlist: record.playlist, snapshot: id + '-' + (stale?.left ? stale.revision : record.revision) };
   }
 
   async state(id: string) {
+    const stale = this.stale.get(id);
+    if (stale?.left) {
+      stale.left--;
+      return { playlist: this.record(id).playlist, snapshot: id + '-' + stale.revision, tracks: structuredClone(stale.tracks) };
+    }
     return { ...await this.metadata(id), tracks: structuredClone(this.record(id).tracks) };
+  }
+
+  /** Ends any read delay, as Spotify eventually shows every write. */
+  catchUp() { this.readLag = 0; this.stale.clear(); }
+
+  private lag(id: string) {
+    const record = this.record(id);
+    if (this.readLag) this.stale.set(id, { left: this.readLag, tracks: structuredClone(record.tracks), revision: record.revision });
   }
 
   async liked() { return [...this.saved].map(uri => this.catalog.get(uri)!); }
@@ -80,6 +97,7 @@ export class FakeSpotify implements MusicService {
     this.events.push('add:' + id);
     if (this.failBackup && id.startsWith('playlist')) throw new Failure('Backup is temporarily unavailable.', 503);
     const record = this.record(id);
+    this.lag(id);
     record.tracks.push(...uris.map(uri => this.catalog.get(uri)!));
     record.revision++;
     if (this.loseAddResponse || this.loseAddResponseFor === id) {
@@ -87,16 +105,17 @@ export class FakeSpotify implements MusicService {
       this.loseAddResponseFor = undefined;
       throw new Failure('Response vanished.', 503, true);
     }
-    return (await this.metadata(id)).snapshot;
+    return id + '-' + record.revision;
   }
 
   async remove(id: string, uris: string[], snapshot: string) {
     if ((await this.metadata(id)).snapshot !== snapshot) throw new Failure('Snapshot conflict.', 409);
     this.events.push('remove:' + id);
+    this.lag(id);
     const record = this.record(id);
     record.tracks = record.tracks.filter(track => !uris.includes(track.uri!));
     record.revision++;
-    return (await this.metadata(id)).snapshot;
+    return id + '-' + record.revision;
   }
 
   async contains(uris: string[]) { return uris.map(uri => this.saved.has(uri)); }

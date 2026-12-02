@@ -1,4 +1,4 @@
-import { useEffect, useEffectEvent, useMemo, useState } from 'react';
+import { useEffect, useEffectEvent, useMemo, useRef, useState } from 'react';
 import {
   ArrowDown, ArrowLeft, ArrowRightLeft, ArrowUp, ArrowUpRight, Clock3, Headphones, Heart, HeartOff, ListMusic, Pause, Play, Search, Trash2, X,
 } from 'lucide-react';
@@ -154,7 +154,9 @@ function TrackView({ source, playlists, canPlay, canUnlike, onPreview, go, error
   const [moving, setMoving] = useState(false);
   const [destination, setDestination] = useState<Destination>({ name: '' });
   const action = useAction();
-  const playback = usePlaylistPlayback(canPlay);
+  // When a song ends, the player continues with the next song in the list as shown.
+  const advance = useRef<() => boolean>(() => false);
+  const playback = usePlaylistPlayback(canPlay, () => advance.current());
   const enableUrl = '/auth/spotify?playback=1' + (liked ? '&liked=1' : '&review=' + source.review.id);
   useEffect(() => { localStorage.setItem(`${sortKey}-sort`, sort); localStorage.setItem(`${sortKey}-direction`, direction); }, [sortKey, sort, direction]);
 
@@ -208,6 +210,11 @@ function TrackView({ source, playlists, canPlay, canUnlike, onPreview, go, error
   const at = playing === undefined ? -1 : queue.indexOf(playing);
   const previousTrack = at > 0 ? queue[at - 1] : undefined;
   const nextTrack = at >= 0 && at < queue.length - 1 ? queue[at + 1] : undefined;
+  advance.current = () => {
+    if (nextTrack === undefined) return false;
+    play(nextTrack);
+    return true;
+  };
   const waiting = canPlay && !playback.ready && !playback.fallback;
 
   const chosen = [...selected].sort((a, b) => a - b);
@@ -294,7 +301,7 @@ function TrackView({ source, playlists, canPlay, canUnlike, onPreview, go, error
             <span className="col-index">{index + 1}</span>
             <button className="play" disabled={!playable(track) || waiting} aria-pressed={isPlaying}
               title={playable(track) ? undefined : 'Unavailable for playback'} aria-label={`${sounding ? 'Pause' : 'Play'} ${track.title}`}
-              onClick={() => isPlaying && canPlay && playback.ready ? playback.toggle() : play(index)}>
+              onClick={() => isPlaying && canPlay && playback.loaded === spotifyTrack(track)?.[0] ? playback.toggle() : play(index)}>
               <Artwork src={track.artwork} />
               <span className="play-icon">{sounding ? <Pause size={16} /> : <Play size={16} />}</span>
             </button>
@@ -354,7 +361,7 @@ function TrackView({ source, playlists, canPlay, canUnlike, onPreview, go, error
     {playing !== undefined && tracks[playing] && <PlaylistPlayer track={tracks[playing]} enabled={canPlay} enableUrl={enableUrl}
       playback={playback} close={() => { playback.close(); setPlaying(undefined); }}
       onPrevious={previousTrack === undefined ? undefined : () => play(previousTrack)}
-      onNext={nextTrack === undefined ? undefined : () => play(nextTrack)}
+      onNext={nextTrack === undefined ? undefined : () => play(nextTrack)} onRetry={() => play(playing)}
       selected={selected.has(playing)} onSelect={closed ? undefined : checked => select([playing], checked)} />}
   </div>;
 }

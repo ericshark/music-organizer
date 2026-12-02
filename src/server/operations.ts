@@ -25,6 +25,7 @@ export type Job = Operation & {
   expires: number;
 };
 
+const wait = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 const same = (left: string[], right: string[]) => left.length === right.length && left.every((item, index) => item === right[index]);
 const label = (track: Track) => track.artist ? `${track.title} — ${track.artist}` : track.title;
 function ordered(state: PlaylistState) {
@@ -34,6 +35,8 @@ function ordered(state: PlaylistState) {
 export class Operations {
   busy = false;
   private runningId?: string;
+  /** Spotify's reads can trail its writes by a few seconds, so verification reads again after these pauses (ms). */
+  settleDelays = [0, 500, 1000, 1500, 2500, 4000];
 
   constructor(private store: Store, private spotify: MusicService) {}
 
@@ -68,7 +71,12 @@ export class Operations {
   async cleanup(review: Review, selected?: number[], destination?: Destination) {
     const live = await this.spotify.metadata(review.source.playlist.id);
     if (live.playlist.access !== 'owned') throw new Failure('Choose a playlist you own to review.', 403);
-    if (live.snapshot !== review.source.snapshot) throw new Failure('Spotify changed this playlist. Start a fresh review to apply changes.', 409);
+    if (live.snapshot !== review.source.snapshot) {
+      // A new snapshot ID with the same songs in the same order is not a real change.
+      const state = await this.spotify.state(review.source.playlist.id);
+      if (!same(ordered(state), ordered(review.source))) throw new Failure('Spotify changed this playlist. Reload it to apply changes.', 409);
+      live.snapshot = state.snapshot;
+    }
 
     if (destination && selected) return this.move(review, selected, destination, live);
     const job = this.draft('cleanup', live.playlist.name);
@@ -227,10 +235,11 @@ export class Operations {
   start(id: string, retry: boolean) {
     if (this.busy) throw new Failure('Another Spotify operation is running.', 409);
     const job = this.get(id);
-    if (job.status !== (retry ? 'paused' : 'preview')) throw new Failure('This operation cannot be started again.', 409);
+    // A retry continues approved work; every step re-verifies the playlists before it writes.
+    if (retry ? !['paused', 'conflict'].includes(job.status) : job.status !== 'preview') throw new Failure('This operation cannot be started again.', 409);
     if (!retry && Date.now() > job.expires) throw new Failure('This preview expired. Create a fresh preview.', 409);
     if (!job.todo.length && !job.moveRemovals?.length && !job.pending) throw new Failure('There are no changes to apply.');
-    if (job.review) {
+    if (job.review && !retry) {
       const draft = this.store.get<Review>('review:' + job.review.id);
       if (draft?.version !== job.review.version || draft.closed) throw new Failure('The review changed. Create a fresh preview.', 409);
     }
@@ -250,9 +259,27 @@ export class Operations {
     return this.public(job);
   }
 
+  /** Reads the playlist until it shows the expected songs, allowing for Spotify's read delay. */
+  private async settle(id: string, expected: string[]) {
+    for (const delay of this.settleDelays) {
+      if (delay) await wait(delay);
+      try {
+        const state = await this.spotify.state(id);
+        if (same(ordered(state), expected)) return state;
+      } catch (error) {
+        // "Changed while loading" is Spotify catching up; anything else is a real failure.
+        if (!(error instanceof Failure && error.status === 409)) throw error;
+      }
+    }
+    return undefined;
+  }
+
   private async checked(current: NonNullable<Job['current']>) {
     const live = await this.spotify.metadata(current.playlist.id);
-    if (live.snapshot !== current.snapshot) throw new Failure('The playlist changed in Spotify. Open it and create a fresh preview.', 409);
+    if (live.snapshot === current.snapshot) return;
+    const state = await this.settle(current.playlist.id, current.uris);
+    if (!state) throw new Failure(`“${current.playlist.name}” changed in Spotify. Open it and create a fresh preview.`, 409);
+    current.snapshot = state.snapshot;
   }
 
   private async send<T>(job: Job, step: Step, request: () => Promise<T>) {
@@ -322,13 +349,16 @@ export class Operations {
       return;
     }
     if (step.kind === 'unlike') {
-      const saved = await this.spotify.contains(step.batch.map(item => item.uri));
-      if (saved.every(value => !value)) return this.finishUnlike(job, step.batch);
-      throw new Failure('Spotify did not confirm the unlike request. Check Liked Songs before continuing.', 409);
+      for (const delay of this.settleDelays) {
+        if (delay) await wait(delay);
+        const saved = await this.spotify.contains(step.batch.map(item => item.uri));
+        if (saved.every(value => !value)) return this.finishUnlike(job, step.batch);
+      }
+      throw new Failure('Spotify has not confirmed the unlike request yet. Retry in a minute, or check Liked Songs.', 409);
     }
-    const state = await this.spotify.state(step.playlist.id);
-    if (!same(ordered(state), step.after) || state.snapshot === step.snapshot) {
-      throw new Failure('Spotify did not confirm the pending batch. Check the playlist before creating a fresh preview.', 409);
+    const state = await this.settle(step.playlist.id, step.after);
+    if (!state) {
+      throw new Failure(`Spotify has not confirmed the last change to “${step.playlist.name}” yet. Retry in a minute, or check the playlist in Spotify.`, 409);
     }
     this.finish(job, step, state);
   }
@@ -349,12 +379,13 @@ export class Operations {
     const removals = new Set(uris);
     const after = kind === 'add' ? [...current.uris, ...uris] : current.uris.filter(uri => !removals.has(uri));
     const step: PlaylistStep = { kind, list, playlist: current.playlist, snapshot: current.snapshot, before: current.uris, after, batch };
-    const snapshot = await this.send(job, step, () => kind === 'add'
+    await this.send(job, step, () => kind === 'add'
       ? this.spotify.add(current.playlist.id, uris)
       : this.spotify.remove(current.playlist.id, uris, current.snapshot));
-    const state = await this.spotify.state(current.playlist.id);
-    if (snapshot !== state.snapshot || !same(ordered(state), after)) {
-      throw new Failure('Spotify returned unexpected playlist contents. Check the playlist before continuing.', 409);
+    // The pending step stays saved until Spotify shows the result, so a retry can pick up from here.
+    const state = await this.settle(current.playlist.id, after);
+    if (!state) {
+      throw new Failure(`Spotify has not confirmed the change to “${current.playlist.name}” yet. Retry in a minute, or check the playlist in Spotify.`, 409);
     }
     this.finish(job, step, state);
   }

@@ -72,14 +72,24 @@ try {
               if (token === 'fixture') this.listeners.ready({ device_id: 'fixture-device' });
             });
             window.testSpotifyStart = uri => {
+              this.previous = this.uri;
               this.uri = uri;
               this.position = 0;
+              // Spotify reports a paused 0:00 state while loading before it starts the song.
+              this.notify(true);
               this.notify(false);
+            };
+            window.testSpotifyEnd = () => {
+              this.position = 0;
+              this.listeners.player_state_changed({ paused: true, position: 0, duration: 180000,
+                track_window: { current_track: this.current(), previous_tracks: [this.current()] } });
             };
             return true;
           }
           position = 0;
-          notify(paused) { this.listeners.player_state_changed({ paused, position: this.position, duration: 180000, track_window: { current_track: { uri: this.uri } } }); }
+          // Track 2 plays as a regional copy with a different ID, as Spotify's relinking does.
+          current() { return this.uri === 'spotify:track:T2' ? { uri: 'spotify:track:REGIONAL', linked_from: { uri: this.uri } } : { uri: this.uri }; }
+          notify(paused) { this.listeners.player_state_changed({ paused, position: this.position, duration: 180000, track_window: { current_track: this.current(), previous_tracks: [] } }); }
           async seek(position) { this.position = position; document.documentElement.dataset.seek = String(position); this.notify(false); }
           disconnect() {}
           async activateElement() { document.documentElement.dataset.activated = 'true'; }
@@ -127,6 +137,14 @@ try {
     await page.getByRole('button', { name: 'Select Track 2', exact: true }).click();
     await expect(page.getByRole('checkbox', { name: 'Select Track 2 at 2', exact: true })).toBeChecked();
     await page.getByRole('button', { name: 'Select Track 2', exact: true }).click();
+    await page.evaluate(() => (window as unknown as { testSpotifyEnd: () => void }).testSpotifyEnd());
+    await expect(page.getByRole('button', { name: 'Pause Track 3', exact: true })).toBeVisible();
+    assert.equal(started.at(-1), 'spotify:track:T3');
+    await page.getByRole('button', { name: 'Pause Track 3', exact: true }).click();
+    await expect(page.getByRole('button', { name: 'Resume playback' })).toBeEnabled();
+    await expect(page.getByRole('button', { name: 'Play Track 3', exact: true })).toBeVisible();
+    assert.equal(started.length, 5);
+    await page.getByRole('button', { name: 'Resume playback' }).click();
     await page.getByRole('button', { name: 'Pause playback' }).click();
     await expect(page.getByRole('button', { name: 'Resume playback' })).toBeEnabled();
     await page.getByRole('button', { name: 'Close player' }).click();

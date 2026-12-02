@@ -14,13 +14,14 @@ const selection = z.array(z.number().int().nonnegative()).max(20_000);
 const destination = z.union([z.object({ id }), z.object({ name: z.string().trim().min(1).max(100) })]);
 const browserPaths = ['/', '/review', '/organize', '/transfer', '/history'];
 
-export function createApp({ store, clientId, origin, service, assets }: {
-  store: Store; clientId: string; origin: string; service?: MusicService; assets?: string;
+export function createApp({ store, clientId, origin, service, assets, settleDelays }: {
+  store: Store; clientId: string; origin: string; service?: MusicService; assets?: string; settleDelays?: number[];
 }) {
   const app = Fastify({ bodyLimit: 2 * 1024 * 1024 });
   const spotify = new Spotify(store, clientId, origin + '/auth/spotify/callback');
   const music = service ?? spotify;
   const operations = new Operations(store, music);
+  if (settleDelays) operations.settleDelays = settleDelays;
   const attempts = new Map<string, { verifier: string; expires: number; write: boolean; playback: boolean; review?: string; liked?: boolean }>();
   const matching = new Set<string>();
   let likedCache: Awaited<ReturnType<MusicService['liked']>> = [];

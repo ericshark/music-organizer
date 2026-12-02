@@ -3,7 +3,11 @@ import { Check, Headphones, Pause, Play, RotateCcw, SkipBack, SkipForward, Volum
 import type { Track } from '../model.ts';
 import { api, Artwork, SpotifyLink } from './ui.tsx';
 
-type PlayerState = { paused: boolean; position?: number; duration?: number; track_window: { current_track: { uri: string } } };
+type SdkTrack = { uri: string; linked_from?: { uri: string | null } };
+type PlayerState = {
+  paused: boolean; position?: number; duration?: number;
+  track_window: { current_track: SdkTrack; previous_tracks?: SdkTrack[] };
+};
 type PlayerEvents = {
   ready: { device_id: string };
   not_ready: { device_id: string };
@@ -62,7 +66,11 @@ function loadSdk() {
   return pendingSdk;
 }
 
-export function usePlaylistPlayback(enabled: boolean) {
+/**
+ * Drives Spotify's browser player. `onEnded` runs when the current song finishes;
+ * it returns true when it started another song.
+ */
+export function usePlaylistPlayback(enabled: boolean, onEnded?: () => boolean) {
   const sdkPlayer = useRef<Player | undefined>(undefined);
   const device = useRef<string | undefined>(undefined);
   const activeUri = useRef<string | undefined>(undefined);
@@ -73,6 +81,14 @@ export function usePlaylistPlayback(enabled: boolean) {
   const [ready, setReady] = useState(false);
   const [paused, setPaused] = useState(true);
   const [starting, setStarting] = useState(false);
+  const startingRef = useRef(false);
+  // The song Spotify has confirmed is loaded, so play/pause can toggle it instead of restarting it.
+  const [loaded, setLoaded] = useState<string>();
+  const endedFor = useRef<string | undefined>(undefined);
+  const lastProgress = useRef({ position: 0, duration: 0 });
+  const endedHandler = useRef(onEnded);
+  useEffect(() => { endedHandler.current = onEnded; });
+  useEffect(() => { startingRef.current = starting; }, [starting]);
   const [volume, setVolume] = useState(0.65);
   const [problem, setProblem] = useState('');
   const [fallback, setFallback] = useState(false);
@@ -146,12 +162,33 @@ export function usePlaylistPlayback(enabled: boolean) {
         }
       });
       player.addListener('player_state_changed', state => {
-        if (!stopped && state && state.track_window.current_track.uri === activeUri.current) {
-          setPaused(state.paused);
-          setStarting(false);
-          if (typeof state.position === 'number') mark(state.position);
-          if (state.duration) setLength(state.duration);
+        const active = activeUri.current;
+        if (stopped || !state || !active) return;
+        // Spotify may play a regional copy of a song; linked_from names the song that was asked for.
+        const matches = (track?: SdkTrack) => Boolean(track && (track.uri === active || track.linked_from?.uri === active));
+        const current = state.track_window.current_track;
+        const position = state.position ?? 0;
+        const finishedHere = matches(current) && state.paused && position === 0
+          && (state.track_window.previous_tracks?.some(matches) || lastProgress.current.position >= lastProgress.current.duration - 3000);
+        const movedOn = !matches(current) && Boolean(state.track_window.previous_tracks?.some(matches));
+        if (!startingRef.current && endedFor.current !== active && lastProgress.current.duration > 0 && (finishedHere || movedOn)) {
+          endedFor.current = active;
+          setPaused(true);
+          mark(lastProgress.current.duration);
+          // Without a next song, stop Spotify from continuing with its own autoplay picks.
+          if (!endedHandler.current?.()) void player.pause().catch(() => {});
+          return;
         }
+        if (!matches(current)) return;
+        // A paused state at 0:00 while starting is Spotify still loading the song.
+        if (startingRef.current && state.paused && position === 0) return;
+        startingRef.current = false;
+        setStarting(false);
+        setLoaded(active);
+        setPaused(state.paused);
+        mark(position);
+        if (state.duration) setLength(state.duration);
+        lastProgress.current = { position, duration: state.duration ?? lastProgress.current.duration };
       });
       if (!await player.connect()) unavailable('Spotify’s browser player could not connect.');
     }).catch(error => unavailable(error.message));
@@ -185,6 +222,10 @@ export function usePlaylistPlayback(enabled: boolean) {
     const activate = player.activateElement().catch(() => {});
     const number = ++command.current;
     activeUri.current = uri;
+    endedFor.current = undefined;
+    lastProgress.current = { position: 0, duration: 0 };
+    startingRef.current = true;
+    setLoaded(undefined);
     setPaused(true);
     setStarting(true);
     mark(0);
@@ -208,6 +249,8 @@ export function usePlaylistPlayback(enabled: boolean) {
   function close() {
     command.current++;
     activeUri.current = undefined;
+    startingRef.current = false;
+    setLoaded(undefined);
     setStarting(false);
     setPaused(true);
     const player = sdkPlayer.current;
@@ -245,6 +288,7 @@ export function usePlaylistPlayback(enabled: boolean) {
     const player = sdkPlayer.current;
     if (!player) return;
     const previous = position.current.from + (paused ? 0 : performance.now() - position.current.at);
+    endedFor.current = undefined;
     mark(ms);
     void player.seek(Math.round(ms)).catch(() => {
       mark(previous);
@@ -261,7 +305,7 @@ export function usePlaylistPlayback(enabled: boolean) {
 
   return {
     play, toggle, seek, replay, changeVolume, mute: () => changeVolume(volume > 0 ? 0 : lastVolume.current), close,
-    ready, paused, starting, volume, problem, fallback, elapsed, length,
+    ready, paused, starting, volume, problem, fallback, elapsed, length, loaded,
   };
 }
 
@@ -274,9 +318,9 @@ function time(ms: number) {
   return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
 }
 
-export function PlaylistPlayer({ track, playback, enabled, enableUrl, close, onPrevious, onNext, selected, onSelect }: {
+export function PlaylistPlayer({ track, playback, enabled, enableUrl, close, onPrevious, onNext, onRetry, selected, onSelect }: {
   track: Track; playback: ReturnType<typeof usePlaylistPlayback>; enabled: boolean; enableUrl: string; close: () => void;
-  onPrevious?: () => void; onNext?: () => void; selected?: boolean; onSelect?: (selected: boolean) => void;
+  onPrevious?: () => void; onNext?: () => void; onRetry?: () => void; selected?: boolean; onSelect?: (selected: boolean) => void;
 }) {
   const [scrub, setScrub] = useState<number>();
   const match = spotifyTrack(track);
@@ -302,7 +346,7 @@ export function PlaylistPlayer({ track, playback, enabled, enableUrl, close, onP
       <div className="player-buttons">
         <button className="icon" aria-label="Previous track" disabled={!onPrevious} onClick={onPrevious}><SkipBack size={18} /></button>
         {browserPlayer && <button className="icon player-toggle" aria-label={playback.paused ? 'Resume playback' : 'Pause playback'}
-          disabled={playback.starting} onClick={playback.toggle}>{playback.paused ? <Play size={18} /> : <Pause size={18} />}</button>}
+          disabled={playback.starting} onClick={() => playback.loaded === uri ? playback.toggle() : onRetry?.()}>{playback.paused ? <Play size={18} /> : <Pause size={18} />}</button>}
         <button className="icon" aria-label="Next track" disabled={!onNext} onClick={onNext}><SkipForward size={18} /></button>
         {browserPlayer && <button className="icon" aria-label="Replay track" title="Replay from the start" disabled={playback.starting}
           onClick={playback.replay}><RotateCcw size={16} /></button>}
