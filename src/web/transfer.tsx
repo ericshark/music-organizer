@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { ArrowRight, Download, FileUp } from 'lucide-react';
+import { ArrowRight, Download } from 'lucide-react';
 import type { ImportDraft, ImportRow, Operation, Playlist } from '../model.ts';
 import { api, DestinationPicker, Dialog, downloadCsv, duration, ErrorNote, PageTitle, TrackName, useAction, type Destination } from './ui.tsx';
 
@@ -72,8 +72,8 @@ export function TransferPage({ playlists, initial, onPreview }: {
   return <>
     <PageTitle title="Transfer from YouTube Music">Import a track list, check the matches, and add the approved songs to Spotify.</PageTitle>
     {!focused && <ErrorNote error={action.error} />}
-    {!draft ? <section className="panel import-panel">
-      <div className="import-icon"><FileUp size={28} /></div><h2>Import a track list</h2>
+    {!draft ? <section className="import-panel">
+      <h2>Import a track list</h2>
       <p>Unzip your Google Takeout download and choose the CSV for the playlist or music library. You can also use a CSV with title and artist columns.</p>
       <label>Track list CSV<input type="file" accept=".csv,text/csv" onChange={event => setFile(event.target.files?.[0])} /></label>
       <div className="actions"><button className="primary" disabled={!file || action.busy} onClick={importFile}>Load track list</button>

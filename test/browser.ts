@@ -48,11 +48,14 @@ try {
             });
             window.testSpotifyStart = uri => {
               this.uri = uri;
+              this.position = 0;
               this.notify(false);
             };
             return true;
           }
-          notify(paused) { this.listeners.player_state_changed({ paused, track_window: { current_track: { uri: this.uri } } }); }
+          position = 0;
+          notify(paused) { this.listeners.player_state_changed({ paused, position: this.position, duration: 180000, track_window: { current_track: { uri: this.uri } } }); }
+          async seek(position) { this.position = position; document.documentElement.dataset.seek = String(position); this.notify(false); }
           disconnect() {}
           async activateElement() { document.documentElement.dataset.activated = 'true'; }
           async setVolume(volume) { document.documentElement.dataset.volume = String(volume); }
@@ -62,9 +65,11 @@ try {
         window.onSpotifyWebPlaybackSDKReady();
       `,
     }));
+    const started: string[] = [];
     await page.route('**/api/playback/start', async route => {
       const payload = route.request().postDataJSON() as { uri: string; device: string };
-      assert.deepEqual(payload, { uri: 'spotify:track:T1', device: 'fixture-device' });
+      assert.equal(payload.device, 'fixture-device');
+      started.push(payload.uri);
       assert.equal(await page.locator('html').getAttribute('data-activated'), 'true');
       await route.fulfill({ json: { ok: true } });
       await page.evaluate(uri => (window as unknown as { testSpotifyStart: (uri: string) => void }).testSpotifyStart(uri), payload.uri);
@@ -79,6 +84,24 @@ try {
     await expect(volume).toHaveValue('0');
     await page.getByRole('button', { name: 'Unmute', exact: true }).click();
     await expect(volume).toHaveValue('66');
+    await expect(page.getByLabel('Spotify player').getByText('3:00', { exact: true })).toBeVisible();
+    const seek = page.getByRole('slider', { name: 'Seek' });
+    await seek.focus();
+    await seek.press('End');
+    await expect(page.locator('html')).toHaveAttribute('data-seek', '180000');
+    await page.getByRole('button', { name: 'Replay track' }).click();
+    await expect(page.locator('html')).toHaveAttribute('data-seek', '0');
+    await expect(page.getByRole('button', { name: 'Previous track' })).toBeDisabled();
+    await page.getByRole('button', { name: 'Next track' }).click();
+    await expect(page.getByRole('button', { name: 'Pause playback' })).toBeEnabled();
+    await page.getByRole('button', { name: 'Next track' }).click();
+    await expect(page.getByRole('button', { name: 'Pause playback' })).toBeEnabled();
+    await page.getByRole('button', { name: 'Previous track' }).click();
+    await expect(page.getByRole('button', { name: 'Pause playback' })).toBeEnabled();
+    assert.deepEqual(started, ['spotify:track:T1', 'spotify:track:T2', 'spotify:track:T3', 'spotify:track:T2']);
+    await page.getByRole('button', { name: 'Select Track 2', exact: true }).click();
+    await expect(page.getByRole('checkbox', { name: 'Select Track 2 at 2', exact: true })).toBeChecked();
+    await page.getByRole('button', { name: 'Select Track 2', exact: true }).click();
     await page.getByRole('button', { name: 'Pause playback' }).click();
     await expect(page.getByRole('button', { name: 'Resume playback' })).toBeEnabled();
     await page.getByRole('button', { name: 'Close player' }).click();

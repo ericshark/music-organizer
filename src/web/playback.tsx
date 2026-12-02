@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
-import { Headphones, Pause, Play, Volume2, VolumeX, X } from 'lucide-react';
+import { Check, Headphones, Pause, Play, RotateCcw, SkipBack, SkipForward, Volume2, VolumeX, X } from 'lucide-react';
 import type { Track } from '../model.ts';
 import { api, Artwork, SpotifyLink } from './ui.tsx';
 
-type PlayerState = { paused: boolean; track_window: { current_track: { uri: string } } };
+type PlayerState = { paused: boolean; position?: number; duration?: number; track_window: { current_track: { uri: string } } };
 type PlayerEvents = {
   ready: { device_id: string };
   not_ready: { device_id: string };
@@ -22,6 +22,7 @@ type Player = {
   pause(): Promise<void>;
   resume(): Promise<void>;
   setVolume(value: number): Promise<void>;
+  seek(position: number): Promise<void>;
 };
 type Sdk = { Player: new (options: { name: string; getOAuthToken: (receive: (token: string) => void) => void; volume: number }) => Player };
 
@@ -75,6 +76,21 @@ export function usePlaylistPlayback(enabled: boolean) {
   const [volume, setVolume] = useState(0.65);
   const [problem, setProblem] = useState('');
   const [fallback, setFallback] = useState(false);
+  // Spotify reports position only on state changes, so the bar extrapolates between them.
+  const position = useRef({ at: 0, from: 0 });
+  const [elapsed, setElapsed] = useState(0);
+  const [length, setLength] = useState(0);
+
+  useEffect(() => {
+    if (paused) return;
+    const timer = window.setInterval(() => setElapsed(position.current.from + performance.now() - position.current.at), 250);
+    return () => clearInterval(timer);
+  }, [paused]);
+
+  function mark(ms: number) {
+    position.current = { at: performance.now(), from: ms };
+    setElapsed(ms);
+  }
 
   useEffect(() => {
     if (!enabled) return;
@@ -133,6 +149,8 @@ export function usePlaylistPlayback(enabled: boolean) {
         if (!stopped && state && state.track_window.current_track.uri === activeUri.current) {
           setPaused(state.paused);
           setStarting(false);
+          if (typeof state.position === 'number') mark(state.position);
+          if (state.duration) setLength(state.duration);
         }
       });
       if (!await player.connect()) unavailable('Spotify’s browser player could not connect.');
@@ -169,6 +187,8 @@ export function usePlaylistPlayback(enabled: boolean) {
     activeUri.current = uri;
     setPaused(true);
     setStarting(true);
+    mark(0);
+    setLength(0);
     setProblem('');
     playbackQueue.current = playbackQueue.current.then(async () => {
       await activate;
@@ -221,45 +241,103 @@ export function usePlaylistPlayback(enabled: boolean) {
     });
   }
 
-  return { play, toggle, changeVolume, mute: () => changeVolume(volume > 0 ? 0 : lastVolume.current), close, ready, paused, starting, volume, problem, fallback };
+  function seek(ms: number) {
+    const player = sdkPlayer.current;
+    if (!player) return;
+    const previous = position.current.from + (paused ? 0 : performance.now() - position.current.at);
+    mark(ms);
+    void player.seek(Math.round(ms)).catch(() => {
+      mark(previous);
+      setProblem('Spotify could not jump to that point in the track.');
+    });
+  }
+
+  function replay() {
+    const player = sdkPlayer.current;
+    if (!player) return;
+    seek(0);
+    if (paused) void player.resume().catch(() => setProblem('Spotify could not restart the track.'));
+  }
+
+  return {
+    play, toggle, seek, replay, changeVolume, mute: () => changeVolume(volume > 0 ? 0 : lastVolume.current), close,
+    ready, paused, starting, volume, problem, fallback, elapsed, length,
+  };
 }
 
 export function spotifyTrack(track: Track) {
   return /^spotify:(track|episode):([A-Za-z0-9]+)$/.exec(track.uri ?? '');
 }
 
-export function PlaylistPlayer({ track, playback, enabled, enableUrl, close }: {
+function time(ms: number) {
+  const seconds = Math.max(0, Math.floor(ms / 1000));
+  return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
+}
+
+export function PlaylistPlayer({ track, playback, enabled, enableUrl, close, onPrevious, onNext, selected, onSelect }: {
   track: Track; playback: ReturnType<typeof usePlaylistPlayback>; enabled: boolean; enableUrl: string; close: () => void;
+  onPrevious?: () => void; onNext?: () => void; selected?: boolean; onSelect?: (selected: boolean) => void;
 }) {
+  const [scrub, setScrub] = useState<number>();
   const match = spotifyTrack(track);
   if (!match) return null;
   const [uri, kind, id] = match;
   const browserPlayer = enabled && playback.ready && !playback.fallback;
   const url = track.url ?? `https://open.spotify.com/${kind}/${id}`;
-  return <section className="review-player" aria-label="Spotify player">
-    <div className="review-player-bar">
-      <div className="track-name"><Artwork src={track.artwork} href={url} /><span><strong>{track.title}</strong><small>{track.artist}</small></span></div>
-      {browserPlayer && <div className="player-controls">
-        <button className="icon player-toggle" aria-label={playback.paused ? 'Resume playback' : 'Pause playback'}
-          disabled={playback.starting} onClick={playback.toggle}>{playback.paused ? <Play /> : <Pause />}</button>
+  const length = playback.length || track.duration;
+  const at = Math.min(scrub ?? playback.elapsed, length || Infinity);
+  const commit = () => {
+    if (scrub === undefined) return;
+    playback.seek(scrub);
+    setScrub(undefined);
+  };
+  return <section className="player" aria-label="Spotify player">
+    <div className="player-track">
+      <Artwork src={track.artwork} href={url} />
+      <span className="player-title"><strong>{track.title}</strong><small>{track.artist}</small></span>
+      {onSelect && <button className="icon player-select" aria-pressed={selected} aria-label={`Select ${track.title}`}
+        title={selected ? 'Selected' : 'Select this track'} onClick={() => onSelect(!selected)}><Check size={16} /></button>}
+    </div>
+    <div className="player-center">
+      <div className="player-buttons">
+        <button className="icon" aria-label="Previous track" disabled={!onPrevious} onClick={onPrevious}><SkipBack size={18} /></button>
+        {browserPlayer && <button className="icon player-toggle" aria-label={playback.paused ? 'Resume playback' : 'Pause playback'}
+          disabled={playback.starting} onClick={playback.toggle}>{playback.paused ? <Play size={18} /> : <Pause size={18} />}</button>}
+        <button className="icon" aria-label="Next track" disabled={!onNext} onClick={onNext}><SkipForward size={18} /></button>
+        {browserPlayer && <button className="icon" aria-label="Replay track" title="Replay from the start" disabled={playback.starting}
+          onClick={playback.replay}><RotateCcw size={16} /></button>}
+      </div>
+      {browserPlayer && <div className="player-seek">
+        <span>{time(at)}</span>
+        <input type="range" className="range" aria-label="Seek" aria-valuetext={`${time(at)} of ${time(length)}`} min="0" max={Math.max(1, Math.round(length / 1000))}
+          step="1" value={Math.round(at / 1000)} disabled={!length || playback.starting} style={{ '--fill': `${length ? (at / length) * 100 : 0}%` } as React.CSSProperties}
+          onChange={event => setScrub(Number(event.target.value) * 1000)} onPointerUp={commit} onKeyUp={commit} onBlur={commit} />
+        <span>{time(length)}</span>
+      </div>}
+    </div>
+    <div className="player-side">
+      {browserPlayer && <div className="player-volume">
         <button className="icon" aria-label={playback.volume ? 'Mute' : 'Unmute'} onClick={playback.mute}>
-          {playback.volume ? <Volume2 /> : <VolumeX />}
+          {playback.volume ? <Volume2 size={17} /> : <VolumeX size={17} />}
         </button>
-        <input type="range" aria-label="Volume" aria-valuetext={`${Math.round(playback.volume * 100)} percent`}
-          min="0" max="100" value={Math.round(playback.volume * 100)} onChange={event => playback.changeVolume(Number(event.target.value) / 100)} />
+        <input type="range" className="range" aria-label="Volume" aria-valuetext={`${Math.round(playback.volume * 100)} percent`} min="0" max="100"
+          value={Math.round(playback.volume * 100)} style={{ '--fill': `${playback.volume * 100}%` } as React.CSSProperties}
+          onChange={event => playback.changeVolume(Number(event.target.value) / 100)} />
       </div>}
       <div className="player-links">
-        <a className="secondary" href={uri}>Open Spotify desktop</a>
+        <a className="text-link" href={uri}>Open Spotify desktop</a>
         <SpotifyLink url={url}>Web player</SpotifyLink>
-        <button className="icon" aria-label="Close player" onClick={close}><X /></button>
       </div>
+      <button className="icon" aria-label="Close player" onClick={close}><X size={18} /></button>
     </div>
-    {playback.starting && <small className="player-message" role="status">Starting playback…</small>}
-    {playback.problem && <p className="player-message" role="status">{playback.problem}</p>}
-    {!browserPlayer && <>
-      {!enabled && <div className="playback-enable"><Headphones size={17} /><a href={enableUrl}>Enable one-click playback and volume</a></div>}
-      <iframe key={id} title={`Spotify player for ${track.title}`} src={`https://open.spotify.com/embed/${kind}/${id}`}
-        allow="autoplay; clipboard-write; encrypted-media; fullscreen; picture-in-picture" height="152" width="100%" />
-    </>}
+    {(playback.starting || playback.problem || !browserPlayer) && <div className="player-extra">
+      {playback.starting && <small role="status">Starting playback…</small>}
+      {playback.problem && <p role="status">{playback.problem}</p>}
+      {!browserPlayer && <>
+        {!enabled && <p className="playback-enable"><Headphones size={16} /><a href={enableUrl}>Enable browser playback for autoplay, seeking, and volume</a></p>}
+        <iframe key={id} title={`Spotify player for ${track.title}`} src={`https://open.spotify.com/embed/${kind}/${id}`}
+          allow="autoplay; clipboard-write; encrypted-media; fullscreen; picture-in-picture" height="80" width="100%" />
+      </>}
+    </div>}
   </section>;
 }
