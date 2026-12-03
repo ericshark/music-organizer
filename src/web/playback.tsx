@@ -75,8 +75,6 @@ export function usePlaylistPlayback(enabled: boolean, onEnded?: () => boolean) {
   const sdkPlayer = useRef<Player | undefined>(undefined);
   const device = useRef<string | undefined>(undefined);
   const activeUri = useRef<string | undefined>(undefined);
-  const playingSdkUri = useRef<string | undefined>(undefined);
-  const previousUri = useRef<string | undefined>(undefined);
   const startSent = useRef(false);
   const resumedOnce = useRef(false);
   const playbackQueue = useRef(Promise.resolve());
@@ -85,6 +83,7 @@ export function usePlaylistPlayback(enabled: boolean, onEnded?: () => boolean) {
   const lastVolume = useRef(0.65);
   const [ready, setReady] = useState(false);
   const [paused, setPaused] = useState(true);
+  const pausedRef = useRef(true);
   const [starting, setStarting] = useState(false);
   const [startAttempt, setStartAttempt] = useState(0);
   const startingRef = useRef(false);
@@ -173,6 +172,7 @@ export function usePlaylistPlayback(enabled: boolean, onEnded?: () => boolean) {
       player.addListener('autoplay_failed', () => {
         if (!stopped && activeUri.current) {
           setProblem('Your browser blocked playback. Press play in the bottom player to allow audio.');
+          pausedRef.current = true;
           setPaused(true);
           setStarting(false);
         }
@@ -181,34 +181,38 @@ export function usePlaylistPlayback(enabled: boolean, onEnded?: () => boolean) {
         const active = activeUri.current;
         if (stopped || !state || !active) return;
         // Spotify may play a regional copy of a song; linked_from names the song that was asked for.
-        const matches = (track?: SdkTrack) => Boolean(track && (
-          track.uri === active || track.linked_from?.uri === active || (playingSdkUri.current && track.uri === playingSdkUri.current)
-        ));
+        const matches = (track?: SdkTrack) => Boolean(track && (track.uri === active || track.linked_from?.uri === active));
         const current = state.track_window.current_track;
-        const position = state.position ?? 0;
-        const finishedHere = matches(current) && state.paused && position === 0
-          && (state.track_window.previous_tracks?.some(matches) || lastProgress.current.position >= lastProgress.current.duration - 3000);
+        const pos = state.position ?? 0;
+        const estimated = pausedRef.current
+          ? position.current.from
+          : position.current.from + Math.max(0, performance.now() - position.current.at);
+        const duration = lastProgress.current.duration;
+        // Require the song to have actually reached near its end so buffering or stale SDK events never skip tracks.
+        const reachedEnd = duration > 0 && Math.max(lastProgress.current.position, estimated) >= duration - 8000;
+        const finishedHere = matches(current) && state.paused && pos === 0
+          && (state.track_window.previous_tracks?.some(matches) || lastProgress.current.position >= duration - 8000);
         const movedOn = !matches(current) && Boolean(state.track_window.previous_tracks?.some(matches));
-        if (!startingRef.current && endedFor.current !== active && lastProgress.current.duration > 0 && (finishedHere || movedOn)) {
+        if (!startingRef.current && endedFor.current !== active && reachedEnd && (finishedHere || movedOn)) {
           endedFor.current = active;
+          pausedRef.current = true;
           setPaused(true);
-          mark(lastProgress.current.duration);
+          mark(duration);
           // Without a next song, stop Spotify from continuing with its own autoplay picks.
           if (!endedHandler.current?.()) void player.pause().catch(() => {});
           return;
         }
-        const relinkedPlaying = startingRef.current && startSent.current && !state.paused && Boolean(current?.uri && current.uri !== previousUri.current);
-        if (!matches(current) && !relinkedPlaying) return;
+        if (!matches(current)) return;
         // A paused state at 0:00 while starting is Spotify still loading the song.
-        if (startingRef.current && state.paused && position === 0) return;
-        playingSdkUri.current = current.uri;
+        if (startingRef.current && state.paused && pos === 0) return;
         startingRef.current = false;
         setStarting(false);
         setLoaded(active);
+        pausedRef.current = state.paused;
         setPaused(state.paused);
-        mark(position);
+        mark(pos);
         if (state.duration) setLength(state.duration);
-        lastProgress.current = { position, duration: state.duration ?? lastProgress.current.duration };
+        lastProgress.current = { position: pos, duration: state.duration ?? lastProgress.current.duration };
       });
       if (!await player.connect()) unavailable('Spotify’s browser player could not connect.');
     }).catch(error => unavailable(error.message));
@@ -219,8 +223,7 @@ export function usePlaylistPlayback(enabled: boolean, onEnded?: () => boolean) {
       sdkPlayer.current?.disconnect();
       sdkPlayer.current = undefined;
       activeUri.current = undefined;
-      playingSdkUri.current = undefined;
-      previousUri.current = undefined;
+      pausedRef.current = true;
       device.current = undefined;
       setReady(false);
       setStarting(false);
@@ -235,9 +238,7 @@ export function usePlaylistPlayback(enabled: boolean, onEnded?: () => boolean) {
       void sdkPlayer.current?.getCurrentState().then(state => {
         const current = state?.track_window.current_track;
         if (!state || !active || !startingRef.current || !current) return;
-        const directMatch = current.uri === active || current.linked_from?.uri === active;
-        const relinkedPlaying = startSent.current && !state.paused && current.uri !== previousUri.current;
-        if (!directMatch && !relinkedPlaying) return;
+        if (current.uri !== active && current.linked_from?.uri !== active) return;
         if (state.paused && !state.position) {
           if (startSent.current && !resumedOnce.current) {
             resumedOnce.current = true;
@@ -245,10 +246,10 @@ export function usePlaylistPlayback(enabled: boolean, onEnded?: () => boolean) {
           }
           return;
         }
-        playingSdkUri.current = current.uri;
         startingRef.current = false;
         setStarting(false);
         setLoaded(active);
+        pausedRef.current = state.paused;
         setPaused(state.paused);
         mark(state.position ?? 0);
         if (state.duration) setLength(state.duration);
@@ -257,6 +258,7 @@ export function usePlaylistPlayback(enabled: boolean, onEnded?: () => boolean) {
     }, 1200);
     const timeout = window.setTimeout(() => {
       setStarting(false);
+      pausedRef.current = true;
       setPaused(true);
       setProblem('Spotify did not confirm playback. Try the track again or open it in Spotify.');
     }, 10_000);
@@ -272,14 +274,13 @@ export function usePlaylistPlayback(enabled: boolean, onEnded?: () => boolean) {
     }
     const activate = player.activateElement().catch(() => {});
     const number = ++command.current;
-    previousUri.current = playingSdkUri.current;
-    playingSdkUri.current = undefined;
     activeUri.current = uri;
     startSent.current = false;
     resumedOnce.current = false;
     endedFor.current = undefined;
     lastProgress.current = { position: 0, duration: 0 };
     startingRef.current = true;
+    pausedRef.current = true;
     setLoaded(undefined);
     setPaused(true);
     setStarting(true);
@@ -296,6 +297,7 @@ export function usePlaylistPlayback(enabled: boolean, onEnded?: () => boolean) {
       } catch (error) {
         if (number === command.current) {
           setStarting(false);
+          pausedRef.current = true;
           setPaused(true);
           setProblem(error instanceof Error ? error.message : 'Spotify could not start playback.');
         }
@@ -306,11 +308,11 @@ export function usePlaylistPlayback(enabled: boolean, onEnded?: () => boolean) {
   function close() {
     command.current++;
     activeUri.current = undefined;
-    playingSdkUri.current = undefined;
-    previousUri.current = undefined;
     startSent.current = false;
     resumedOnce.current = false;
     startingRef.current = false;
+    pausedRef.current = true;
+    lastProgress.current = { position: 0, duration: 0 };
     setLoaded(undefined);
     setStarting(false);
     setPaused(true);
@@ -348,10 +350,12 @@ export function usePlaylistPlayback(enabled: boolean, onEnded?: () => boolean) {
   function seek(ms: number) {
     const player = sdkPlayer.current;
     if (!player) return;
-    const previous = position.current.from + (paused ? 0 : performance.now() - position.current.at);
+    const previous = position.current.from + (pausedRef.current ? 0 : performance.now() - position.current.at);
     endedFor.current = undefined;
+    lastProgress.current.position = ms;
     mark(ms);
     void player.seek(Math.round(ms)).catch(() => {
+      lastProgress.current.position = previous;
       mark(previous);
       setProblem('Spotify could not jump to that point in the track.');
     });

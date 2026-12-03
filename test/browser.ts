@@ -72,6 +72,9 @@ try {
               if (token === 'fixture') this.listeners.ready({ device_id: 'fixture-device' });
             });
             window.testSpotifyStart = uri => {
+              const old = this.uri ? this.current() : undefined;
+              // Simulate a stale SDK event from the previous song arriving before the new song loads.
+              if (old) this.listeners.player_state_changed({ paused: false, position: 2000, duration: 180000, track_window: { current_track: old, previous_tracks: [] } });
               this.previous = this.uri;
               this.uri = uri;
               this.position = 0;
@@ -79,7 +82,20 @@ try {
               this.notify(true);
               this.notify(false);
             };
+            window.testSpotifyGlitch = () => {
+              // Simulate stale/buffering events early in a track that must NOT skip to the next song.
+              this.position = 2000;
+              this.notify(false);
+              this.listeners.player_state_changed({ paused: true, position: 0, duration: 180000,
+                track_window: { current_track: this.current(), previous_tracks: [this.current()] } });
+              this.listeners.player_state_changed({ paused: false, position: 1000, duration: 180000,
+                track_window: { current_track: { uri: 'spotify:track:STALE' }, previous_tracks: [this.current()] } });
+              this.notify(false);
+            };
             window.testSpotifyEnd = () => {
+              // Advance near the end of the track before reporting completion.
+              this.position = 178000;
+              this.notify(false);
               this.position = 0;
               this.listeners.player_state_changed({ paused: true, position: 0, duration: 180000,
                 track_window: { current_track: this.current(), previous_tracks: [this.current()] } });
@@ -137,6 +153,9 @@ try {
     await page.getByRole('button', { name: 'Select Track 2', exact: true }).click();
     await expect(page.getByRole('checkbox', { name: 'Select Track 2 at 2', exact: true })).toBeChecked();
     await page.getByRole('button', { name: 'Select Track 2', exact: true }).click();
+    await page.evaluate(() => (window as unknown as { testSpotifyGlitch: () => void }).testSpotifyGlitch());
+    await expect(page.getByRole('button', { name: 'Pause Track 2', exact: true })).toBeVisible();
+    assert.equal(started.length, 4);
     await page.evaluate(() => (window as unknown as { testSpotifyEnd: () => void }).testSpotifyEnd());
     await expect(page.getByRole('button', { name: 'Pause Track 3', exact: true })).toBeVisible();
     assert.equal(started.at(-1), 'spotify:track:T3');
