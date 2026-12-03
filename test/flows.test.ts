@@ -246,21 +246,23 @@ test('removing and moving tolerate Spotify reads that lag behind writes', async 
   assert.equal((await result(removal.id)).status, 'complete');
   assert.equal(service.record('source').tracks.length, 248);
 
-  const fresh = await api<Review>('/reviews', 'POST', { playlist: 'source', fresh: true });
-  const move = await api<Operation>('/reviews/' + fresh.id + '/preview', 'POST', { indices: [5], destination: { id: 'dest' } });
+  const move = await api<Operation>('/reviews/' + review.id + '/preview', 'POST', { indices: [5], destination: { id: 'dest' } });
   await api('/operations/' + move.id + '/confirm', 'POST');
   assert.equal((await result(move.id)).status, 'complete');
   assert.equal(service.record('source').tracks.length, 247);
   assert.deepEqual(service.record('dest').tracks.map(track => track.title), ['Track 2', 'Track 7']);
 });
 
-test('an operation stopped while Spotify catches up can be retried and finishes', async t => {
+test('an operation with a lost response while Spotify catches up can be retried and finishes', async t => {
   const { app, api, service, result } = fixture(new FakeSpotify(120));
   t.after(() => app.close());
   service.readLag = 10;
+  service.loseRemoveResponse = true;
   const review = await api<Review>('/reviews', 'POST', { playlist: 'source' });
   const removal = await api<Operation>('/reviews/' + review.id + '/preview', 'POST', { indices: [3] });
   await api('/operations/' + removal.id + '/confirm', 'POST');
+  assert.equal((await result(removal.id)).status, 'paused');
+  await api('/operations/' + removal.id + '/retry', 'POST');
   const stopped = await result(removal.id);
   assert.equal(stopped.status, 'conflict');
   assert.match(stopped.error!, /has not confirmed/);
@@ -271,6 +273,33 @@ test('an operation stopped while Spotify catches up can be retried and finishes'
   assert.equal(service.record('source').tracks.length, 119);
   assert.deepEqual(service.events, ['remove:source']);
   assert.equal(service.records.size, 2);
+});
+
+test('multi-batch moves skip full playlist re-reads and cache the destination across moves', async t => {
+  const { app, api, service, result } = fixture(new FakeSpotify(200));
+  t.after(() => app.close());
+  const review = await api<Review>('/reviews', 'POST', { playlist: 'source' });
+  const stateSpy = t.mock.method(service, 'state');
+
+  const first = await api<Operation>('/reviews/' + review.id + '/preview', 'POST', {
+    indices: Array.from({ length: 120 }, (_, i) => i + 2),
+    destination: { id: 'dest' },
+  });
+  assert.equal(stateSpy.mock.callCount(), 1);
+  await api('/operations/' + first.id + '/confirm', 'POST');
+  assert.equal((await result(first.id)).status, 'complete');
+  // Confirmed writes use the returned snapshot ID without re-reading every page of either playlist.
+  assert.equal(stateSpy.mock.callCount(), 1);
+
+  const second = await api<Operation>('/reviews/' + review.id + '/preview', 'POST', {
+    indices: [0, 2, 3],
+    destination: { id: 'dest' },
+  });
+  await api('/operations/' + second.id + '/confirm', 'POST');
+  assert.equal((await result(second.id)).status, 'complete');
+  assert.equal(stateSpy.mock.callCount(), 1);
+  assert.equal(service.record('dest').tracks.length, 124);
+  assert.equal(service.record('source').tracks.length, 77);
 });
 
 test('history returns only Spotify operations newest first and unchanged playlists reuse the saved copy', async t => {

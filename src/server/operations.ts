@@ -5,6 +5,7 @@ import { Store } from './store.ts';
 
 type Planned = { uri: string; label: string };
 type PlaylistRecord = { playlist: Playlist; snapshot: string; uris: string[] };
+type CachedPlaylist = { snapshot: string; uris: string[]; aliases: string[] };
 type PlaylistStep = { list?: 'moveSource'; kind: 'add' | 'remove'; playlist: Playlist; before: string[]; after: string[]; snapshot: string; batch: Planned[] };
 type Step = PlaylistStep | { kind: 'create'; name: string; created?: Playlist } | { kind: 'unlike'; batch: Planned[] };
 type Destination = { id: string } | { name: string };
@@ -34,10 +35,30 @@ function ordered(state: PlaylistState) {
 export class Operations {
   busy = false;
   private runningId?: string;
-  /** Spotify's reads can trail its writes by a few seconds, so verification reads again after these pauses (ms). */
-  settleDelays = [0, 500, 1000, 1500, 2500, 4000];
+  /** Spotify's reads can trail its writes by a few seconds, so recovery reads again after these pauses (ms). */
+  settleDelays = [300, 1000, 2500, 4000];
 
   constructor(private store: Store, private spotify: MusicService) {}
+
+  /** Reads a destination playlist, reusing the cached song list when its snapshot has not changed. */
+  private async destinationState(id: string) {
+    const live = await this.spotify.metadata(id);
+    const cached = this.store.get<CachedPlaylist>('dest-cache:' + id);
+    if (cached && cached.snapshot === live.snapshot) {
+      return { playlist: live.playlist, snapshot: live.snapshot, uris: cached.uris, aliases: cached.aliases };
+    }
+    const state = await this.spotify.state(id);
+    const uris = ordered(state);
+    const allAliases = state.tracks.flatMap(aliases);
+    this.store.put('dest-cache:' + id, { snapshot: state.snapshot, uris, aliases: allAliases });
+    return { playlist: state.playlist, snapshot: state.snapshot, uris, aliases: allAliases };
+  }
+
+  private updateDestinationCache(id: string, snapshot: string, uris: string[], addedUris: string[] = []) {
+    const previous = this.store.get<CachedPlaylist>('dest-cache:' + id);
+    const nextAliases = previous ? [...new Set([...previous.aliases, ...addedUris])] : [...new Set(uris)];
+    this.store.put('dest-cache:' + id, { snapshot, uris, aliases: nextAliases });
+  }
 
   public(job: Job): Operation {
     return {
@@ -71,9 +92,9 @@ export class Operations {
     const live = await this.spotify.metadata(review.source.playlist.id);
     if (live.playlist.access !== 'owned') throw new Failure('Choose a playlist you own to review.', 403);
     if (live.snapshot !== review.source.snapshot) {
-      // A new snapshot ID with the same songs in the same order is not a real change.
-      const state = await this.spotify.state(review.source.playlist.id);
-      if (!same(ordered(state), ordered(review.source))) throw new Failure('Spotify changed this playlist. Reload it to apply changes.', 409);
+      // A new snapshot ID with the same songs in the same order is not a real change, and reads can briefly trail our last write.
+      const state = await this.settle(review.source.playlist.id, ordered(review.source));
+      if (!state) throw new Failure('Spotify changed this playlist. Reload it to apply changes.', 409);
       live.snapshot = state.snapshot;
     }
 
@@ -119,7 +140,7 @@ export class Operations {
 
   private async move(review: Review, indices: number[], destination: Destination, live: Awaited<ReturnType<MusicService['metadata']>>) {
     if ('id' in destination && destination.id === live.playlist.id) throw new Failure('Choose a different destination playlist.');
-    const state = 'id' in destination ? await this.spotify.state(destination.id) : undefined;
+    const state = 'id' in destination ? await this.destinationState(destination.id) : undefined;
     const job = this.draft('move', state?.playlist.name ?? ('name' in destination ? destination.name : 'Playlist'));
     job.destination = destination;
     job.sourceName = live.playlist.name;
@@ -127,10 +148,10 @@ export class Operations {
     job.source = ordered(review.source);
     job.moveSource = { ...live, uris: job.source };
     if (state) {
-      job.current = { playlist: state.playlist, snapshot: state.snapshot, uris: ordered(state) };
+      job.current = { playlist: state.playlist, snapshot: state.snapshot, uris: state.uris };
       job.targetUrl = state.playlist.url;
     }
-    const present = new Set(state?.tracks.flatMap(aliases));
+    const present = new Set(state?.aliases);
     const selected = this.selectedTracks(review, new Set(indices), job);
     const alreadyPresent = new Set(selected.filter(({ track }) => aliases(track).some(uri => present.has(uri))).map(({ uri }) => uri));
     const eligible = selected.filter(({ track, uri }) => {
@@ -147,15 +168,15 @@ export class Operations {
   }
 
   async copy(kind: 'copy' | 'transfer', tracks: Track[], destination: Destination, outcomes: Job['outcomes'] = []) {
-    const state = 'id' in destination ? await this.spotify.state(destination.id) : undefined;
+    const state = 'id' in destination ? await this.destinationState(destination.id) : undefined;
     const job = this.draft(kind, state?.playlist.name ?? ('name' in destination ? destination.name : 'Playlist'));
     job.destination = destination;
     job.outcomes = outcomes;
     if (state) {
-      job.current = { playlist: state.playlist, snapshot: state.snapshot, uris: ordered(state) };
+      job.current = { playlist: state.playlist, snapshot: state.snapshot, uris: state.uris };
       job.targetUrl = state.playlist.url;
     }
-    const seen = new Set(state?.tracks.flatMap(aliases));
+    const seen = new Set(state?.aliases);
     for (const track of tracks) {
       const uri = uriOf(track);
       const name = label(track);
@@ -201,8 +222,8 @@ export class Operations {
     if (copy.kind !== 'copy' || !copy.current || !copy.added.length || !['complete', 'conflict', 'paused'].includes(copy.status)) {
       throw new Failure('There are no verified additions to unlike.', 409);
     }
-    const destination = await this.spotify.state(copy.current.playlist.id);
-    const present = new Set(destination.tracks.flatMap(aliases));
+    const destination = await this.destinationState(copy.current.playlist.id);
+    const present = new Set(destination.aliases);
     const job = this.draft('unlike', 'Liked Songs');
     job.destination = { id: destination.playlist.id };
     job.targetUrl = destination.playlist.url;
@@ -282,10 +303,15 @@ export class Operations {
     }
   }
 
-  private finish(job: Job, step: PlaylistStep, state: PlaylistState) {
+  private finish(job: Job, step: PlaylistStep, state: Pick<PlaylistState, 'playlist' | 'snapshot'>) {
     const record = { playlist: state.playlist, snapshot: state.snapshot, uris: step.after };
     if (step.list === 'moveSource') job.moveSource = record;
     else job.current = record;
+    if (step.kind === 'add') {
+      this.updateDestinationCache(step.playlist.id, state.snapshot, step.after, step.batch.map(item => item.uri));
+    } else if (this.store.get('dest-cache:' + step.playlist.id)) {
+      this.store.put('dest-cache:' + step.playlist.id, { snapshot: state.snapshot, uris: step.after, aliases: [...new Set(step.after)] });
+    }
     const completed = new Set(step.batch.map(item => item.uri));
     if (step.list === 'moveSource') {
       job.moveRemovals = job.moveRemovals?.filter(item => !completed.has(item.uri));
@@ -356,21 +382,15 @@ export class Operations {
   }
 
   private async playlistBatch(job: Job, current: NonNullable<Job['current']>, batch: Planned[], kind: PlaylistStep['kind'], list?: PlaylistStep['list']) {
-    if (list === 'moveSource' && job.current) await this.checked(job.current);
-    await this.checked(current);
     const uris = batch.map(item => item.uri);
     const removals = new Set(uris);
     const after = kind === 'add' ? [...current.uris, ...uris] : current.uris.filter(uri => !removals.has(uri));
     const step: PlaylistStep = { kind, list, playlist: current.playlist, snapshot: current.snapshot, before: current.uris, after, batch };
-    await this.send(job, step, () => kind === 'add'
+    // Spotify returns the new snapshot ID when the write succeeds; only an ambiguous failure needs a full re-read on retry.
+    const snapshot = await this.send(job, step, () => kind === 'add'
       ? this.spotify.add(current.playlist.id, uris)
       : this.spotify.remove(current.playlist.id, uris, current.snapshot));
-    // The pending step stays saved until Spotify shows the result, so a retry can pick up from here.
-    const state = await this.settle(current.playlist.id, after);
-    if (!state) {
-      throw new Failure(`Spotify has not confirmed the change to “${current.playlist.name}” yet. Retry in a minute, or check the playlist in Spotify.`, 409);
-    }
-    this.finish(job, step, state);
+    this.finish(job, step, { playlist: { ...current.playlist, total: after.length }, snapshot });
   }
 
   private async run(job: Job) {
@@ -382,7 +402,6 @@ export class Operations {
       if (job.kind === 'move') {
         if (!job.current && job.destination && 'name' in job.destination) await this.create(job, job.destination.name);
         while (job.todo.length) {
-          await this.checked(source);
           await this.playlistBatch(job, job.current!, job.todo.slice(0, 100), 'add');
         }
         while (job.moveRemovals?.length) {
@@ -397,20 +416,21 @@ export class Operations {
         const batch = job.todo.slice(0, 40);
         const uris = batch.map(item => item.uri);
         await this.send(job, { kind: 'unlike', batch }, () => this.spotify.unlike(uris));
-        await this.reconcile(job);
+        this.finishUnlike(job, batch);
       }
     } else if (job.kind === 'unlike' && job.destination && 'id' in job.destination) {
+      const dest = await this.destinationState(job.destination.id);
+      const present = new Set(dest.aliases);
+      if (job.todo.some(item => !present.has(item.uri))) throw new Failure('A track is no longer in the destination. Preview the unlike operation again.', 409);
       while (job.todo.length) {
-        const state = await this.spotify.state(job.destination.id);
-        const present = new Set(state.tracks.flatMap(aliases));
         const batch = job.todo.slice(0, 40);
-        if (batch.some(item => !present.has(item.uri))) throw new Failure('A track is no longer in the destination. Preview the unlike operation again.', 409);
         const uris = batch.map(item => item.uri);
         await this.send(job, { kind: 'unlike', batch }, () => this.spotify.unlike(uris));
-        await this.reconcile(job);
+        this.finishUnlike(job, batch);
       }
     } else {
       if (!job.current && job.destination && 'name' in job.destination) await this.create(job, job.destination.name);
+      if (job.current && job.todo.length) await this.checked(job.current);
       while (job.todo.length && job.current) await this.playlistBatch(job, job.current, job.todo.slice(0, 100), 'add');
     }
     job.status = 'complete';

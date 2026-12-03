@@ -25,6 +25,7 @@ export class FakeSpotify implements MusicService {
   readonly records = new Map<string, { playlist: Playlist; revision: number; tracks: Track[] }>();
   loseAddResponse = false;
   loseAddResponseFor?: string;
+  loseRemoveResponse = false;
   lostCreateResponse = false;
   /** Number of reads after each write that still return the old contents, like Spotify's read delay. */
   readLag = 0;
@@ -107,12 +108,16 @@ export class FakeSpotify implements MusicService {
   }
 
   async remove(id: string, uris: string[], snapshot: string) {
-    if ((await this.metadata(id)).snapshot !== snapshot) throw new Failure('Snapshot conflict.', 409);
+    const record = this.record(id);
+    if (id + '-' + record.revision !== snapshot) throw new Failure('Snapshot conflict.', 409);
     this.events.push('remove:' + id);
     this.lag(id);
-    const record = this.record(id);
     record.tracks = record.tracks.filter(track => !uris.includes(track.uri!));
     record.revision++;
+    if (this.loseRemoveResponse) {
+      this.loseRemoveResponse = false;
+      throw new Failure('Response vanished.', 503, true);
+    }
     return id + '-' + record.revision;
   }
 

@@ -147,12 +147,16 @@ export class Spotify implements MusicService {
       }
       if (response.status === 429) {
         const data = await response.json().catch(() => null);
-        const seconds = Number(response.headers.get('retry-after') ?? 1);
+        const seconds = Number(response.headers.get('retry-after') ?? 0);
         if (data?.error?.reason === 'QUOTA_EXCEEDED') {
-          this.quotaPausedUntil = Date.now() + Math.max(60, seconds || 0) * 1000;
-          throw new Failure('Spotify’s developer quota is exhausted. Try again later.', 429);
+          const waitSeconds = Math.max(60, Number.isFinite(seconds) && seconds > 0 ? seconds : 0);
+          this.quotaPausedUntil = Date.now() + waitSeconds * 1000;
+          const hint = Number.isFinite(seconds) && seconds > 0
+            ? seconds >= 120 ? `Try again in about ${Math.ceil(seconds / 60)} minutes.` : `Try again in ${Math.ceil(seconds)} seconds.`
+            : 'Try again later.';
+          throw new Failure(`Spotify’s developer quota is exhausted. ${hint}`, 429);
         }
-        this.blockedUntil = Date.now() + Math.max(1, seconds || 0) * 1000;
+        this.blockedUntil = Date.now() + Math.max(1, Number.isFinite(seconds) && seconds > 0 ? seconds : 1) * 1000;
         if (attempt < 2) continue;
         throw new Failure('Spotify is rate limiting requests. Try again later.', 429);
       }
@@ -210,7 +214,7 @@ export class Spotify implements MusicService {
           results[index] = (await this.request<Page<T>>(url.href)).items;
         }
       };
-      await Promise.all(Array.from({ length: Math.min(6, offsets.length) }, worker));
+      await Promise.all(Array.from({ length: Math.min(4, offsets.length) }, worker));
       for (const items of results) all.push(...items);
       return all;
     }
